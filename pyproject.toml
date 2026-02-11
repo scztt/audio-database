@@ -25,6 +25,9 @@ dependencies = [
     "msgpack>=1.1.2",
 ]
 
+[project.scripts]
+audio-db = "audiodb.cli:app"
+
 [tool.pdm]
 distribution = false
 
