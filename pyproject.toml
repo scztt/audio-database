@@ -1,7 +1,7 @@
 [project]
-name = "audio-databasea"
-version = "0.1.0"
-description = "Default template for PDM package"
+name = "audio-database"
+version = "0.2.0"
+description = "Audio similarity search with FAISS + VGGish embeddings"
 authors = [{ name = "scott carver", email = "scott@artificia.org" }]
 
 requires-python = "==3.13.*"
@@ -11,15 +11,12 @@ license = { text = "MIT" }
 dependencies = [
     "numpy>=2.2.5",
     "librosa>=0.11.0",
-    "scikit-learn>=1.6.1",
     "typer[all]>=0.15.4",
     "tqdm>=4.67.1",
-    "pydub>=0.25.1",
     "soundfile>=0.13.1",
     "toml>=0.10.2",
     "torch>=2.7.0",
     "torchvggish>=0.2",
-    "objgraph>=3.6.2",
     "faiss-cpu>=1.13.2",
     "python-osc>=1.9.3",
     "msgpack>=1.1.2",
@@ -31,5 +28,3 @@ audio-db = "audiodb.cli:app"
 [tool.pdm]
 distribution = false
 
-[tool.setuptools]
-py-modules = ["analyze_audio"]

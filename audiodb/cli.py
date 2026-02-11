@@ -124,6 +124,7 @@ def find_similar(
     path: str = typer.Argument(..., help="Audio file to query"),
     time: float = typer.Option(0.0, "--start", "-t", help="Time in seconds"),
     top_k: int = typer.Option(10, "-k", help="Number of results"),
+    all_windows: bool = typer.Option(False, "--all-windows", help="Show all windows, not just best per file"),
     index_dir: str = typer.Option("data", help="Index directory"),
     config: str = typer.Option("config.toml", help="Config file"),
 ):
@@ -131,7 +132,9 @@ def find_similar(
     async def _run_search():
         db = _make_db(index_dir, config)
         await db.load()
-        results = await db.search_by_file(path, time, top_k)
+        results = await db.search_by_file(
+            path, time, top_k, unique_files=not all_windows,
+        )
         for r in results:
             typer.echo(
                 f"  {r['rank']:2d}  "
@@ -194,6 +197,50 @@ def benchmark(
         )
 
     _run(_run_bench())
+
+
+@app.command("random-query")
+def random_query(
+    top_k: int = typer.Option(8, "-k", help="Number of results"),
+    index_dir: str = typer.Option("data", help="Index directory"),
+    config: str = typer.Option("config.toml", help="Config file"),
+):
+    """Pick a random file + time from the index and find similar sounds."""
+    import numpy as np
+
+    async def _run_random():
+        db = _make_db(index_dir, config)
+        await db.load()
+        if db.n_vectors == 0:
+            typer.echo("Empty index.")
+            raise typer.Exit(1)
+
+        # Pick a random vector from the index
+        idx = int(np.random.randint(0, db.n_vectors))
+        fpath = db.files[db.file_idx[idx]]
+        start = float(db.start[idx])
+        end = float(db.end[idx])
+
+        basename = Path(fpath).name
+        typer.echo(f"Random pick: {basename} @{start:.1f}-{end:.1f}s")
+        typer.echo(f"  full path: {fpath}")
+        typer.echo()
+
+        results = await db.search_by_index(idx, top_k)
+        # Skip self (rank 0 is usually the query itself)
+        shown = 0
+        for r in results:
+            if r['index_id'] == idx:
+                continue
+            typer.echo(
+                f"  {shown:2d}  "
+                f"score={r['score']:.4f}  "
+                f"{r['file']}  "
+                f"@{r['start']:.1f}-{r['end']:.1f}s"
+            )
+            shown += 1
+
+    _run(_run_random())
 
 
 @app.command("run-server")

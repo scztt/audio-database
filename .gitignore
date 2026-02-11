@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.pdm-python
+
+# Project data
+data/
+models/
+matches/
+clusters.json
+*.faiss
+
+# Sidecar cache dirs
+.audiodb/
+
+# OS
+.DS_Store
+
+# PDM
+pdm.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp

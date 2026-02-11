@@ -121,8 +121,13 @@ class AudioDatabase:
     # --- Search ---
 
     async def search(self, query_vec: np.ndarray, top_k: int = 10,
-                     skip_file: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Search index with a 128-dim vector. Returns list of result dicts."""
+                     skip_file: Optional[str] = None,
+                     unique_files: bool = True) -> List[Dict[str, Any]]:
+        """Search index with a 128-dim vector. Returns list of result dicts.
+
+        Args:
+            unique_files: If True, return only the best window per file.
+        """
         if self.index is None:
             return []
 
@@ -132,18 +137,24 @@ class AudioDatabase:
             vec = vec / norm
         vec = vec.reshape(1, -1)
 
-        search_k = top_k * 3 if skip_file else top_k
+        # Over-fetch to account for deduplication — long recordings
+        # can have hundreds of near-identical windows
+        search_k = top_k * 100 if (skip_file or unique_files) else top_k
         scores, indices = self.index.search(
             vec, min(search_k, self.index.ntotal),
         )
 
         results = []
+        seen_files = set()
         for idx, score in zip(indices[0], scores[0]):
             if idx < 0:
                 continue
             fpath = self.files[self.file_idx[idx]]
             if skip_file and fpath == skip_file:
                 continue
+            if unique_files and fpath in seen_files:
+                continue
+            seen_files.add(fpath)
             results.append({
                 'rank': len(results),
                 'score': float(score),
@@ -159,11 +170,15 @@ class AudioDatabase:
     async def search_by_file(
         self, path: str, time_s: float,
         top_k: int = 10, skip_same: bool = True,
+        unique_files: bool = True,
     ) -> List[Dict[str, Any]]:
         """Find similar sounds to a specific moment in a file.
 
         If the file hasn't been analyzed yet, analyzes it on-the-fly
         so SC can query arbitrary recordings without pre-indexing.
+
+        Args:
+            unique_files: If True, return only the best window per file.
         """
         sc = find_sidecar(Path(path))
         if sc is None:
@@ -187,6 +202,7 @@ class AudioDatabase:
         )
         return await self.search(
             query_vec, top_k, skip_file=skip_file,
+            unique_files=unique_files,
         )
 
     async def search_by_index(self, index_id: int,
