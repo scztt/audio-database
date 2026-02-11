@@ -23,6 +23,8 @@ from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import AsyncIOOSCUDPServer
 from pythonosc.udp_client import SimpleUDPClient
 
+from analyze_audio import find_sidecar, read_sidecar
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger(__name__)
 
@@ -153,7 +155,7 @@ class OSCHandler:
 
     # --- Query handlers ---
 
-    def handle_query_by_file(self, addr, *args):
+    def handle_query_by_file(self, addr, _osc, *args):
         """OSC: /query/by_file <path> <time> [top_k] [skip_same]"""
         if len(args) < 2:
             log.warning("/query/by_file needs at least <path> <time>")
@@ -165,18 +167,14 @@ class OSCHandler:
         skip_same = bool(args[3]) if len(args) > 3 else True
 
         # Load sidecar
-        sidecar = Path(fpath + '.json') if not fpath.endswith('.json') else Path(fpath)
-        if not Path(fpath).suffix.endswith('.json'):
-            sidecar = Path(fpath).with_suffix(Path(fpath).suffix + '.json')
-
-        if not sidecar.exists():
-            log.warning("Sidecar not found: %s", sidecar)
+        sidecar = find_sidecar(Path(fpath))
+        if sidecar is None:
+            log.warning("Sidecar not found for: %s", fpath)
             client = self._get_client(addr)
-            client.send_message('/error', [f"Sidecar not found: {sidecar}"])
+            client.send_message('/error', [f"No sidecar for: {fpath}"])
             return
 
-        with open(sidecar, 'r') as f:
-            data = json.load(f)
+        data = read_sidecar(sidecar)
 
         # Find feature at time
         query_vec = self._feature_for_time(data['features'], query_time)
@@ -192,7 +190,7 @@ class OSCHandler:
         self._send_results(client, results)
         log.info("/query/by_file %s @%.1fs -> %d results", Path(fpath).name, query_time, len(results))
 
-    def handle_query_by_index(self, addr, *args):
+    def handle_query_by_index(self, addr, _osc, *args):
         """OSC: /query/by_index <index_id> [top_k]"""
         if len(args) < 1:
             return
@@ -210,7 +208,7 @@ class OSCHandler:
         self._send_results(client, results)
         log.info("/query/by_index %d -> %d results", index_id, len(results))
 
-    def handle_query_by_vector(self, addr, *args):
+    def handle_query_by_vector(self, addr, _osc, *args):
         """OSC: /query/by_vector <f1> <f2> ... <f128> [top_k]"""
         if len(args) < 128:
             log.warning("/query/by_vector needs 128 floats + optional top_k")
@@ -223,7 +221,7 @@ class OSCHandler:
         self._send_results(client, results)
         log.info("/query/by_vector -> %d results", len(results))
 
-    def handle_query_random(self, addr, *args):
+    def handle_query_random(self, addr, _osc, *args):
         """OSC: /query/random [count]"""
         count = int(args[0]) if args else 10
         results = self.idx.random_entries(count)
@@ -231,7 +229,7 @@ class OSCHandler:
         self._send_results(client, results)
         log.info("/query/random -> %d results", len(results))
 
-    def handle_stats(self, addr, *args):
+    def handle_stats(self, addr, _osc, *args):
         """OSC: /stats"""
         client = self._get_client(addr)
         client.send_message('/stats/reply', [
@@ -243,14 +241,14 @@ class OSCHandler:
 
     # --- Admin handlers ---
 
-    def handle_reload(self, addr, *args):
+    def handle_reload(self, addr, _osc, *args):
         """OSC: /reload — reload FAISS index from disk."""
         self.idx.reload()
         client = self._get_client(addr)
         client.send_message('/reload/done', [self.idx.n_vectors, self.idx.n_files])
         log.info("/reload -> %d vectors", self.idx.n_vectors)
 
-    def handle_analyze(self, addr, *args):
+    def handle_analyze(self, addr, _osc, *args):
         """OSC: /analyze [folder] — trigger analysis in background."""
         folder = str(args[0]) if args else self.sounds_root
         if not folder:
@@ -281,7 +279,7 @@ class OSCHandler:
 
         self._analyze_task = asyncio.ensure_future(_run())
 
-    def handle_build_index(self, addr, *args):
+    def handle_build_index(self, addr, _osc, *args):
         """OSC: /build_index [folder] — rebuild FAISS index from sidecars."""
         folder = str(args[0]) if args else self.sounds_root
         if not folder:
@@ -318,7 +316,7 @@ class OSCHandler:
 
         self._build_task = asyncio.ensure_future(_run())
 
-    def handle_add_file(self, addr, *args):
+    def handle_add_file(self, addr, _osc, *args):
         """OSC: /add_file <audio_path> — analyze a single file and add to index."""
         if not args:
             return
@@ -339,14 +337,13 @@ class OSCHandler:
             await proc.communicate()
 
             # Check sidecar was created
-            sidecar = Path(audio_path).with_suffix(Path(audio_path).suffix + '.json')
-            if not sidecar.exists():
+            sc = find_sidecar(Path(audio_path))
+            if sc is None:
                 client.send_message('/add_file/done', ["error", "analysis failed"])
                 return
 
             # Add vectors to index
-            with open(sidecar, 'r') as f:
-                data = json.load(f)
+            data = read_sidecar(sc)
 
             if not data.get('features'):
                 client.send_message('/add_file/done', ["error", "no features"])

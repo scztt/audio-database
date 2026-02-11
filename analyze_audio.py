@@ -4,6 +4,7 @@ import hashlib
 import os
 from typing import Optional, List, Dict, Any
 import json
+import msgpack
 import toml
 from tqdm import tqdm
 from pathlib import Path
@@ -12,6 +13,7 @@ import time as time_module
 import soundfile as sf
 
 AUDIO_EXTS = {'.wav', '.aiff', '.aif', '.flac', '.mp3'}
+SIDECAR_EXTS = ('.msgpack', '.json')  # preference order
 DATA_DIR = Path('data')
 
 app = typer.Typer()
@@ -74,15 +76,45 @@ def ensure_mono(y: np.ndarray) -> np.ndarray:
 
 
 def sidecar_path(audio_path: Path) -> Path:
-    return audio_path.with_suffix(audio_path.suffix + '.json')
+    """Return the preferred (msgpack) sidecar path for writing."""
+    return audio_path.with_suffix(audio_path.suffix + '.msgpack')
 
 
-def should_analyze(audio_path: Path, sidecar: Path, settings_hash: str) -> bool:
-    if not sidecar.exists():
+def find_sidecar(audio_path: Path) -> Optional[Path]:
+    """Find existing sidecar in preference order (msgpack > json). Returns None if missing."""
+    for ext in SIDECAR_EXTS:
+        p = audio_path.with_suffix(audio_path.suffix + ext)
+        if p.exists():
+            return p
+    return None
+
+
+def read_sidecar(path: Path) -> Dict[str, Any]:
+    """Read a sidecar file (msgpack or json) based on extension."""
+    if path.suffix == '.msgpack':
+        with open(path, 'rb') as f:
+            return msgpack.unpack(f, raw=False)
+    else:
+        with open(path, 'r') as f:
+            return json.load(f)
+
+
+def write_sidecar(path: Path, data: Dict[str, Any]):
+    """Write a sidecar file (msgpack or json) based on extension."""
+    if path.suffix == '.msgpack':
+        with open(path, 'wb') as f:
+            msgpack.pack(data, f, use_bin_type=True)
+    else:
+        with open(path, 'w') as f:
+            json.dump(data, f)
+
+
+def should_analyze(audio_path: Path, settings_hash: str) -> bool:
+    sidecar = find_sidecar(audio_path)
+    if sidecar is None:
         return True
     try:
-        with open(sidecar, 'r') as f:
-            data = json.load(f)
+        data = read_sidecar(sidecar)
         prev_mtime = data.get('file_modtime', None)
         prev_settings = data.get('settings_hash', None)
         cur_mtime = compute_file_modtime(audio_path)
@@ -96,13 +128,21 @@ def should_analyze(audio_path: Path, sidecar: Path, settings_hash: str) -> bool:
 
 
 def all_sidecars(root: str) -> List[Path]:
-    """Find all audio sidecar JSON files (e.g. foo.wav.json) under root."""
-    out = []
+    """Find all audio sidecar files (msgpack or json) under root. Prefers msgpack."""
+    seen_audio = {}  # audio_stem -> sidecar path (best so far)
     for dirpath, _, filenames in os.walk(root):
         for fn in filenames:
-            if any(fn.endswith(ext + ".json") for ext in AUDIO_EXTS):
-                out.append(Path(dirpath) / fn)
-    return out
+            fn_lower = fn.lower()
+            for sc_ext in SIDECAR_EXTS:
+                for audio_ext in AUDIO_EXTS:
+                    suffix = audio_ext + sc_ext
+                    if fn_lower.endswith(suffix):
+                        full = Path(dirpath) / fn
+                        audio_stem = str(full)[:-len(sc_ext)]
+                        if audio_stem not in seen_audio or sc_ext == '.msgpack':
+                            seen_audio[audio_stem] = full
+                        break
+    return list(seen_audio.values())
 
 
 def feature_for_time(features, time):
@@ -320,9 +360,9 @@ def analyze(
     with tqdm(audio_files, desc="Analyzing files") as progress:
         for fpath in progress:
             progress.desc = os.path.basename(fpath).ljust(60, " ")
-            sidecar = sidecar_path(fpath)
-            if not should_analyze(fpath, sidecar, settings_hash) and not re_analyze:
+            if not should_analyze(fpath, settings_hash) and not re_analyze:
                 continue
+            sidecar = sidecar_path(fpath)
             try:
                 features = analyze_audio_file(fpath, settings)
                 info = {
@@ -331,8 +371,7 @@ def analyze(
                     'features': features,
                     'audio_file': str(fpath),
                 }
-                with open(sidecar, 'w') as outf:
-                    json.dump(info, outf)
+                write_sidecar(sidecar, info)
                 if not features:
                     typer.echo(f"Warning: {fpath} produced no features.")
                 done += 1
@@ -359,8 +398,7 @@ def cluster(
     all_features = []
     index = []
     for sc in sidecars:
-        with open(sc, 'r') as f:
-            data = json.load(f)
+        data = read_sidecar(sc)
         for feat in data['features']:
             fvec = np.asarray(feat['feature']).flatten()
             all_features.append(fvec)
@@ -407,9 +445,8 @@ def build_index(
 
     for sc in tqdm(sidecars_list, desc="Loading sidecars"):
         try:
-            with open(sc, 'r') as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, KeyError):
+            data = read_sidecar(sc)
+        except Exception:
             continue
 
         if 'features' not in data or not data['features']:
@@ -477,12 +514,11 @@ def find_similar(
     sr = settings.get('sample_rate', 16000)
 
     # Load query vector from sidecar
-    sidecar_query = Path(query_file).with_suffix(Path(query_file).suffix + ".json")
-    if not sidecar_query.exists():
-        typer.echo(f"Query sidecar {sidecar_query} not found. Run analyze first.")
+    sidecar_query = find_sidecar(Path(query_file))
+    if sidecar_query is None:
+        typer.echo(f"No sidecar found for {query_file}. Run analyze first.")
         raise typer.Exit(1)
-    with open(sidecar_query, "r") as f:
-        query_json = json.load(f)
+    query_json = read_sidecar(sidecar_query)
 
     query_vec = feature_for_time(query_json['features'], start)
     if query_vec is None:
@@ -539,8 +575,7 @@ def find_similar(
         all_features = []
         meta_list = []
         for sc in tqdm(sidecars_list, desc="Loading features"):
-            with open(sc, 'r') as f:
-                data = json.load(f)
+            data = read_sidecar(sc)
             if skip_same and data.get('audio_file') == query_json.get('audio_file'):
                 continue
             if not data.get('features') or not isinstance(data['features'][0], dict):
