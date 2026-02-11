@@ -1,0 +1,5 @@
+window_size = 5                      # in seconds
+hop_size = 2.5                       # in seconds (50% overlap)
+sample_rate = 16000                  # for VGGish, must be 16000
+feature_type = "vggish"              # "vggish" or "mfcc"
+num_mfcc = 13

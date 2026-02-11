@@ -1,187 +1,220 @@
 import typer
-import librosa
 import numpy as np
 import hashlib
 import os
-from typing import Optional
+from typing import Optional, List, Dict, Any
 import json
 import toml
 from tqdm import tqdm
-from typing import List, Dict, Any
 from pathlib import Path
-from sklearn.cluster import KMeans
-from sklearn.neighbors import NearestNeighbors
-import warnings
 import gc
+import time as time_module
+import soundfile as sf
 
-import tracemalloc
+AUDIO_EXTS = {'.wav', '.aiff', '.aif', '.flac', '.mp3'}
+DATA_DIR = Path('data')
 
-tracemalloc.start()
-
-
-# For VGGish
-import torch
-from torchvggish import vggish, vggish_input, vggish_params
-
-AUDIO_EXTS = {'.wav', '.aiff', '.aif', '.flac'}
 app = typer.Typer()
 
-def pad_to_min_length(y, sr, win_s=0.96):
-    min_len = int(sr * win_s)
-    if len(y) < min_len:
-        pad_width = min_len - len(y)
-        y = np.pad(y, (0, pad_width), mode='constant')
-    return y
+# --- Lazy VGGish model ---
+_model = None
+_device = None
+
+
+def get_model_and_device():
+    """Lazy-load VGGish model (no postprocessing = raw float32 embeddings)."""
+    global _model, _device
+    if _model is None:
+        import torch
+        from torchvggish import vggish
+
+        _model = vggish(postprocess=False)
+        _model.eval()
+
+        if torch.backends.mps.is_available():
+            _device = torch.device('mps')
+        else:
+            _device = torch.device('cpu')
+
+        _model.to(_device)
+    return _model, _device
+
+
+# --- Utility functions ---
 
 def load_config(config_path: str) -> Dict[str, Any]:
     return toml.load(config_path)
+
 
 def compute_settings_hash(settings: Dict[str, Any]) -> str:
     relevant = json.dumps(settings, sort_keys=True).encode('utf-8')
     return hashlib.md5(relevant).hexdigest()
 
+
 def compute_file_modtime(filepath: Path) -> float:
     return os.path.getmtime(filepath)
+
 
 def find_audio_files(root: str) -> List[Path]:
     audio_files = []
     for dirpath, _, filenames in os.walk(root):
         for fn in filenames:
+            if fn.startswith('.'):
+                continue
             ext = Path(fn).suffix.lower()
             if ext in AUDIO_EXTS:
                 audio_files.append(Path(dirpath) / fn)
     return audio_files
 
+
 def ensure_mono(y: np.ndarray) -> np.ndarray:
-    # y can be (N,) or (channels, N)
-    if y.ndim == 2:
+    if y.ndim > 1:
         y = np.mean(y, axis=0)
     return y
 
-def get_torch_device():
-    # Use Metal (MPS) if available (Mac), else CPU
-    if torch.backends.mps.is_available():
-        return torch.device('mps')
-    else: 
-        return torch.device('cpu')
+
+def sidecar_path(audio_path: Path) -> Path:
+    return audio_path.with_suffix(audio_path.suffix + '.json')
 
 
-def move_postproc_to_device(model, device):
-    if hasattr(model, 'pproc'):
-        for name in ['_pca_matrix', '_pca_means']:
-            arr = getattr(model.pproc, name, None)
-            if arr is not None:
-                if isinstance(arr, np.ndarray):
-                    arr = torch.from_numpy(arr)
-                arr = arr.to(device)
-                setattr(model.pproc, name, arr)
+def should_analyze(audio_path: Path, sidecar: Path, settings_hash: str) -> bool:
+    if not sidecar.exists():
+        return True
+    try:
+        with open(sidecar, 'r') as f:
+            data = json.load(f)
+        prev_mtime = data.get('file_modtime', None)
+        prev_settings = data.get('settings_hash', None)
+        cur_mtime = compute_file_modtime(audio_path)
+        if prev_mtime != cur_mtime or prev_settings != settings_hash:
+            return True
+        if 'features' not in data or not data['features']:
+            return True
+        return False
+    except Exception:
+        return True
 
-model = vggish()
-model.eval()
-device = get_torch_device()
-model.to(device)
-move_postproc_to_device(model, device)
+
+def all_sidecars(root: str) -> List[Path]:
+    """Find all audio sidecar JSON files (e.g. foo.wav.json) under root."""
+    out = []
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if any(fn.endswith(ext + ".json") for ext in AUDIO_EXTS):
+                out.append(Path(dirpath) / fn)
+    return out
 
 
-def vggish_features(
-    y, sr, win_s, hop_s, 
-    return_window_times=True
-):
-    """
-    y: mono audio (numpy array)
-    sr: sample rate (int)
-    win_s: window size in seconds (float)
-    hop_s: hop size in seconds (float)
-    model: torch VGGish model (should be already .eval() and .to(device))
-    device: torch device ("cpu" or "mps")
-    return_window_times: if True, includes 'start' and 'end' for each feature
-    
-    Returns: list of dicts with 'start', 'end', 'feature'
-    """
-    global model
-    global device
+def feature_for_time(features, time):
+    """Return the feature vector for the window containing `time`, or nearest."""
+    best_feat = None
+    best_dist = float('inf')
+    for f in features:
+        if f['start'] <= time < f['end']:
+            return np.asarray(f['feature'], dtype=np.float32).flatten()
+        f_center = (f['start'] + f['end']) / 2
+        dist = abs(f_center - time)
+        if dist < best_dist:
+            best_feat = np.asarray(f['feature'], dtype=np.float32).flatten()
+            best_dist = dist
+    return best_feat
+
+
+def pad_to_min_length(y, sr, win_s=0.96):
+    min_len = int(sr * win_s)
+    if len(y) < min_len:
+        y = np.pad(y, (0, min_len - len(y)), mode='constant')
+    return y
+
+
+# --- Feature extraction ---
+
+def vggish_features(y, sr, win_s, hop_s):
+    """Extract VGGish embeddings: mean-pooled per window, L2-normalized."""
+    import torch
+    from torchvggish import vggish_input
+
+    model, device = get_model_and_device()
+
     win_samples = int(win_s * sr)
     hop_samples = int(hop_s * sr)
-    
-    # Pad audio so there's at least one window
+
     if len(y) < win_samples:
         y = np.pad(y, (0, win_samples - len(y)), mode='constant')
-    
+
     frames = range(0, len(y) - win_samples + 1, hop_samples)
     if not list(frames):
-        frames = [0]  # always at least one window
+        frames = [0]
 
-    # Batch all windows
     segments = []
     times = []
     for start in frames:
-        segment = y[start:start+win_samples]
+        segment = y[start:start + win_samples]
         if len(segment) < win_samples:
             segment = np.pad(segment, (0, win_samples - len(segment)), mode='constant')
         segments.append(segment)
         times.append((start / sr, (start + win_samples) / sr))
 
-    # Preprocess all segments for VGGish in one batch
-    # vggish_input.waveform_to_examples expects mono audio and sr=16000
-    # If sr != 16000, resample first!
     if sr != 16000:
         import librosa
         segments = [librosa.resample(seg, orig_sr=sr, target_sr=16000) for seg in segments]
-        sr = 16000
+        sr_vggish = 16000
+    else:
+        sr_vggish = sr
 
-    # Stack into a 2D array: (batch_size, samples)
-    batch = np.stack(segments)  # shape: (N, win_samples)
-    
     examples = []
     splits = []
-    for seg in batch:
-        ex = vggish_input.waveform_to_examples(seg, sr)
+    for seg in segments:
+        ex = vggish_input.waveform_to_examples(seg, sr_vggish)
         if torch.is_tensor(ex):
             ex = ex.detach().cpu().numpy()
 
-        # --- Robust shape fix: force ex into (n_frames, 1, 96, 64) ---
         if ex.ndim == 2 and ex.shape == (96, 64):
-            ex = ex[np.newaxis, np.newaxis, :, :]  # (1, 1, 96, 64)
+            ex = ex[np.newaxis, np.newaxis, :, :]
         elif ex.ndim == 3 and ex.shape[1:] == (96, 64):
-            ex = ex[:, np.newaxis, :, :]           # (n_frames, 1, 96, 64)
+            ex = ex[:, np.newaxis, :, :]
         elif ex.ndim == 4 and ex.shape[1:] == (1, 96, 64):
-            pass  # already good
+            pass
         elif ex.shape[0] == 0:
             ex = np.zeros((1, 1, 96, 64), dtype=np.float32)
         else:
-            print(f"[ERROR] Unexpected ex shape: {ex.shape} (ndim={ex.ndim})")
             ex = np.zeros((1, 1, 96, 64), dtype=np.float32)
-        assert ex.ndim == 4 and ex.shape[1:] == (1, 96, 64), f"Bad ex shape: {ex.shape}"
         examples.append(ex)
         splits.append(ex.shape[0])
 
-    examples_batch = np.concatenate(examples, axis=0)  # shape: (sum(splits), 1, 96, 64)
+    examples_batch = np.concatenate(examples, axis=0)
 
-    # Model inference in one go
     with torch.no_grad():
         input_tensor = torch.from_numpy(examples_batch).to(device)
-        feats = model(input_tensor).detach().cpu().numpy()  # (sum(splits), 128)
+        feats = model(input_tensor).detach().cpu().numpy()
 
     if feats.ndim == 1:
-        feats = feats[None, :]   # reshape (128,) → (1, 128)
+        feats = feats[None, :]
 
-    # Now map feats back to window start/end times:
+    # Mean-pool VGGish frames per analysis window, then L2-normalize
     results = []
     feat_idx = 0
-    for i, (start, end) in enumerate(times):
+    for i, (start_t, end_t) in enumerate(times):
         n_frames = splits[i]
-        for j in range(n_frames):
-            entry = {
-                'start': float(start),  # Optionally, adjust to true frame time if needed
-                'end': float(end),
-                'feature': feats[feat_idx].tolist(),
-            }
-            results.append(entry)
-            feat_idx += 1
+        window_feats = feats[feat_idx:feat_idx + n_frames]
+        feat_idx += n_frames
+
+        pooled = window_feats.mean(axis=0)
+        norm = np.linalg.norm(pooled)
+        if norm > 0:
+            pooled = pooled / norm
+
+        results.append({
+            'start': float(start_t),
+            'end': float(end_t),
+            'feature': pooled.tolist(),
+        })
 
     return results
 
-def mfcc_features(y: np.ndarray, sr: int, win_s: float, hop_s: float, num_mfcc: int) -> List[Dict[str, Any]]:
+
+def mfcc_features(y, sr, win_s, hop_s, num_mfcc):
+    import librosa
     n_fft = int(win_s * sr)
     hop_length = int(hop_s * sr)
     results = []
@@ -195,75 +228,83 @@ def mfcc_features(y: np.ndarray, sr: int, win_s: float, hop_s: float, num_mfcc: 
         results.append({
             'start': start / sr,
             'end': (start + n_fft) / sr,
-            'feature': feature
+            'feature': feature,
         })
     return results
 
 
-def analyze_audio_file_part(y, sr, settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    # y = ensure_mono(y)
+def analyze_audio_file_part(y, sr, settings):
     y = pad_to_min_length(y, sr, win_s=settings.get('window_size', 0.96))
     win_s = float(settings['window_size'])
     hop_s = float(settings['hop_size'])
     feature_type = settings.get('feature_type', 'mfcc')
     num_mfcc = int(settings.get('num_mfcc', 13))
-    # Sanity check: file long enough?
     min_samples = int(win_s * sr)
 
     if len(y) < min_samples:
-        warnings.warn(f"File {filepath} is too short for window size; skipping.")
         return []
+
     if feature_type == "vggish":
         features = vggish_features(y, sr, win_s, hop_s)
     elif feature_type == "mfcc":
         features = mfcc_features(y, sr, win_s, hop_s, num_mfcc)
     else:
         raise NotImplementedError(f"Feature type {feature_type} not supported")
-    
+
     del y
     gc.collect()
-
     return features
 
-def analyze_audio_file(filepath: Path, settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    # Loads audio and extracts features using selected method.
+
+def analyze_audio_file(filepath, settings):
+    import librosa
     y, sr = librosa.load(str(filepath), mono=True)
-    
+
     if len(y) < 2**26:
         return analyze_audio_file_part(y, sr, settings)
     else:
         result = []
         start = 0
-        end = 2**26
-        while end < len(y):
+        chunk_size = 2**26
+        while start < len(y):
+            end = min(len(y), start + chunk_size)
             features = analyze_audio_file_part(y[start:end], sr, settings)
             if features:
-                features = [{'start': f['start'] + start / sr, 'end': f['end'] + start / sr, 'feature': f['feature']} for f in features]
+                offset = start / sr
+                features = [
+                    {'start': f['start'] + offset, 'end': f['end'] + offset, 'feature': f['feature']}
+                    for f in features
+                ]
                 result.extend(features)
             start = end
-            end = min(len(y), end + 2**26)
-        return features
+        return result
 
-def sidecar_path(audio_path: Path) -> Path:
-    return audio_path.with_suffix(audio_path.suffix + '.json')
 
-def should_analyze(audio_path: Path, sidecar: Path, settings_hash: str) -> bool:
-    if not sidecar.exists():
-        return True
-    try:
-        with open(sidecar, 'r') as f:
-            data = json.load(f)
-        prev_mtime = data.get('file_modtime', None)
-        prev_settings = data.get('settings_hash', None)
-        cur_mtime = compute_file_modtime(audio_path)
-        if prev_mtime != cur_mtime or prev_settings != settings_hash:
-            return True
-        # Also: if feature list is missing or empty, re-analyze
-        if 'features' not in data or not data['features']:
-            return True
-        return False
-    except Exception:
-        return True
+# --- FAISS helpers ---
+
+def load_faiss_index(index_dir='data'):
+    """Load FAISS index + metadata. Returns (index, meta_dict) or (None, None)."""
+    import faiss
+
+    idx_path = Path(index_dir)
+    faiss_path = idx_path / 'audio.faiss'
+    if not faiss_path.exists():
+        return None, None
+
+    index = faiss.read_index(str(faiss_path))
+    meta = np.load(str(idx_path / 'audio_meta.npz'))
+    with open(str(idx_path / 'audio_files.json'), 'r') as f:
+        files = json.load(f)
+
+    return index, {
+        'files': files,
+        'file_idx': meta['file_idx'],
+        'start': meta['start'],
+        'end': meta['end'],
+    }
+
+
+# --- CLI commands ---
 
 @app.command()
 def analyze(
@@ -271,6 +312,7 @@ def analyze(
     config: str = typer.Option("config.toml", help="Path to config file"),
     re_analyze: bool = typer.Option(False, help="Re-analyze all files"),
 ):
+    """Analyze audio files and write sidecar JSONs with VGGish embeddings."""
     settings = load_config(config)
     settings_hash = compute_settings_hash(settings)
     audio_files = find_audio_files(folder)
@@ -278,7 +320,6 @@ def analyze(
     with tqdm(audio_files, desc="Analyzing files") as progress:
         for fpath in progress:
             progress.desc = os.path.basename(fpath).ljust(60, " ")
-
             sidecar = sidecar_path(fpath)
             if not should_analyze(fpath, sidecar, settings_hash) and not re_analyze:
                 continue
@@ -288,62 +329,49 @@ def analyze(
                     'file_modtime': compute_file_modtime(fpath),
                     'settings_hash': settings_hash,
                     'features': features,
-                    'audio_file': str(fpath)
+                    'audio_file': str(fpath),
                 }
                 with open(sidecar, 'w') as outf:
-                    json.dump(info, outf, indent=2)
-
+                    json.dump(info, outf)
                 if not features:
                     typer.echo(f"Warning: {fpath} produced no features.")
-                
                 done += 1
-
-                del features                
+                del features
             except Exception as e:
                 import traceback
                 typer.echo(f"Error analyzing {fpath}: {e}")
                 traceback.print_exc()
-                continue   
-
+                continue
             gc.collect()
+    typer.echo(f"Analysis complete. {done} files (re)analyzed.")
 
-            # typer.echo(f"Analysis complete. {done} files (re)analyzed.")
-
-def all_sidecars(root: str) -> List[Path]:
-    out = []
-    for dirpath, _, filenames in os.walk(root):
-        for fn in filenames:
-            if any(fn.endswith(ext + ".json") for ext in AUDIO_EXTS):
-                out.append(Path(dirpath) / fn)
-    return out
 
 @app.command()
 def cluster(
     folder: str = typer.Argument(..., help="Root folder"),
     n_clusters: int = typer.Option(10, help="Number of clusters"),
-    out_json: str = typer.Option("clusters.json", help="Cluster summary output file")
+    out_json: str = typer.Option("clusters.json", help="Cluster summary output file"),
 ):
-    """Clusters all segments from all files."""
+    """Cluster all segments from all sidecar files."""
+    from sklearn.cluster import KMeans
+
     sidecars = all_sidecars(folder)
     all_features = []
     index = []
-    for sidecar in sidecars:
-        with open(sidecar, 'r') as f:
+    for sc in sidecars:
+        with open(sc, 'r') as f:
             data = json.load(f)
         for feat in data['features']:
             fvec = np.asarray(feat['feature']).flatten()
-            print(fvec)
             all_features.append(fvec)
             index.append({
                 'file': data['audio_file'],
                 'start': feat['start'],
-                'end': feat['end']
+                'end': feat['end'],
             })
-
     if not all_features:
         typer.echo("No features found for clustering.")
         return
-    
     X = np.array(all_features)
     kmeans = KMeans(n_clusters=n_clusters, random_state=0)
     labels = kmeans.fit_predict(X)
@@ -354,60 +382,101 @@ def cluster(
         json.dump(clusters, f, indent=2)
     typer.echo(f"Clustering complete. Clusters written to {out_json}.")
 
-import soundfile as sf  # Add at the top
 
-def ensure_mono(y):
-    if y.ndim > 1:
-        y = np.mean(y, axis=0)
-    return y
+@app.command()
+def build_index(
+    folder: str = typer.Argument(..., help="Root folder with sidecar JSONs"),
+    output_dir: str = typer.Option("data", help="Directory to save FAISS index"),
+):
+    """Build FAISS index from all sidecar JSON files."""
+    import faiss
 
-def load_config(config_path):
-    # Dummy config loader; replace with your implementation
-    import toml
-    return toml.load(config_path)
+    t0 = time_module.time()
+    out = Path(output_dir)
+    out.mkdir(exist_ok=True)
 
-def all_sidecars(folder):
-    """Find all *.json sidecar files recursively in folder."""
-    return list(Path(folder).rglob("*.json"))
+    sidecars_list = all_sidecars(folder)
+    typer.echo(f"Found {len(sidecars_list)} sidecar files")
 
-def feature_for_time(features, time):
-    """
-    features: list of dicts with 'start', 'end', 'feature'
-    time: float, seconds
-    Returns the feature vector (flattened) for the window containing 'time',
-    or the nearest window if none contains it.
-    """
-    best_feat = None
-    best_dist = float('inf')
-    for f in features:
-        f_center = (f['start'] + f['end']) / 2
-        if f['start'] <= time < f['end']:
-            return np.asarray(f['feature']).flatten()
-        dist = abs(f_center - time)
-        if dist < best_dist:
-            best_feat = np.asarray(f['feature']).flatten()
-            best_dist = dist
-    return best_feat
+    all_vecs = []
+    file_indices = []
+    starts = []
+    ends = []
+    unique_files = []
+    file_to_idx = {}
+
+    for sc in tqdm(sidecars_list, desc="Loading sidecars"):
+        try:
+            with open(sc, 'r') as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, KeyError):
+            continue
+
+        if 'features' not in data or not data['features']:
+            continue
+        if not isinstance(data['features'][0], dict):
+            continue
+
+        audio_file = data.get('audio_file', str(sc))
+        if audio_file not in file_to_idx:
+            file_to_idx[audio_file] = len(unique_files)
+            unique_files.append(audio_file)
+        fidx = file_to_idx[audio_file]
+
+        for feat in data['features']:
+            vec = np.asarray(feat['feature'], dtype=np.float32).flatten()
+            norm = np.linalg.norm(vec)
+            if norm > 0:
+                vec = vec / norm
+            all_vecs.append(vec)
+            file_indices.append(fidx)
+            starts.append(feat['start'])
+            ends.append(feat['end'])
+
+    if not all_vecs:
+        typer.echo("No vectors found!")
+        return
+
+    X = np.stack(all_vecs).astype(np.float32)
+    dim = X.shape[1]
+
+    index = faiss.IndexFlatIP(dim)
+    index.add(X)
+
+    faiss.write_index(index, str(out / 'audio.faiss'))
+    np.savez(
+        str(out / 'audio_meta.npz'),
+        file_idx=np.array(file_indices, dtype=np.int32),
+        start=np.array(starts, dtype=np.float32),
+        end=np.array(ends, dtype=np.float32),
+    )
+    with open(str(out / 'audio_files.json'), 'w') as f:
+        json.dump(unique_files, f)
+
+    elapsed = time_module.time() - t0
+    index_mb = os.path.getsize(str(out / 'audio.faiss')) / 1024 / 1024
+    typer.echo(f"Index built: {X.shape[0]} vectors, {dim} dims, {len(unique_files)} files")
+    typer.echo(f"Index size: {index_mb:.1f} MB")
+    typer.echo(f"Build time: {elapsed:.1f}s")
+
 
 @app.command()
 def find_similar(
     folder: str = typer.Argument(..., help="Root folder"),
     query_file: str = typer.Argument(..., help="Audio file to query"),
-    start: float = typer.Option(0.0, help="Time in query file (s) to use for similarity"),
-    duration: float = typer.Option(5.0, help="Audio segment duration to extract for outputs"),
+    start: float = typer.Option(0.0, help="Time in query file (s)"),
+    duration: float = typer.Option(5.0, help="Duration for saved audio segments"),
     config: str = typer.Option("config.toml", help="Config file"),
-    top_k: int = typer.Option(5, help="Number of similar segments to find"),
-    skip_same: bool = typer.Option(True, help="Skip segments from the same file as the query"),
-    save_audio_matches: Optional[str] = typer.Option(None, help="If set, extracts and saves audio segments here"),
+    top_k: int = typer.Option(5, help="Number of similar segments"),
+    skip_same: bool = typer.Option(True, help="Skip same-file matches"),
+    save_audio_matches: Optional[str] = typer.Option(None, help="Save matched audio here"),
+    index_dir: str = typer.Option("data", help="FAISS index directory"),
 ):
-    """
-    Finds top-K most similar segments to a single feature at the given time in the query file.
-    Optionally extracts and saves audio for the query and matches.
-    """
+    """Find top-K similar audio segments using FAISS index (or brute-force fallback)."""
     settings = load_config(config)
-    sr = settings.get('sample_rate', 16000)  # Use your default sample rate
+    sr = settings.get('sample_rate', 16000)
 
-    # --- 1. Load query features from sidecar ---
+    # Load query vector from sidecar
     sidecar_query = Path(query_file).with_suffix(Path(query_file).suffix + ".json")
     if not sidecar_query.exists():
         typer.echo(f"Query sidecar {sidecar_query} not found. Run analyze first.")
@@ -417,80 +486,201 @@ def find_similar(
 
     query_vec = feature_for_time(query_json['features'], start)
     if query_vec is None:
-        typer.echo("Could not find any feature near the requested start time.")
+        typer.echo("No feature found near requested time.")
         raise typer.Exit(1)
 
-    # --- 2. Gather all features from dataset ---
-    sidecars = all_sidecars(folder)
-    all_features = []
-    index = []
-    for sidecar in sidecars:
-        with open(sidecar, 'r') as f:
-            data = json.load(f)
-        same_file = data['audio_file'] == query_json['audio_file']
-        
-        if same_file and skip_same:
-            continue
-        
-        if (len(data['features']) == 0 or not isinstance(data['features'][0], dict)):
-            print(f"Skipping {sidecar}: not a valid JSON file.")
-            continue
-        
-        for feat in data['features']:
-            fvec = np.asarray(feat['feature']).flatten()
-            all_features.append(fvec)
-            index.append({
-                'file': data['audio_file'],
-                'start': feat['start'],
-                'end': feat['end']
+    # L2 normalize query
+    norm = np.linalg.norm(query_vec)
+    if norm > 0:
+        query_vec = query_vec / norm
+    query_vec = query_vec.reshape(1, -1).astype(np.float32)
+
+    # Try FAISS index
+    idx_path = Path(index_dir)
+    faiss_path = idx_path / 'audio.faiss'
+
+    if faiss_path.exists():
+        import faiss
+
+        t0 = time_module.time()
+        index = faiss.read_index(str(faiss_path))
+        meta = np.load(str(idx_path / 'audio_meta.npz'))
+        with open(str(idx_path / 'audio_files.json'), 'r') as f:
+            files_list = json.load(f)
+        load_time = time_module.time() - t0
+
+        search_k = top_k * 3 if skip_same else top_k
+        t0 = time_module.time()
+        scores, indices = index.search(query_vec, min(search_k, index.ntotal))
+        search_time = time_module.time() - t0
+
+        typer.echo(f"Index: {index.ntotal} vectors, loaded in {load_time:.3f}s, searched in {search_time * 1000:.1f}ms")
+
+        results = []
+        query_audio = query_json.get('audio_file', '')
+        for idx, score in zip(indices[0], scores[0]):
+            if idx < 0:
+                continue
+            fpath = files_list[meta['file_idx'][idx]]
+            if skip_same and fpath == query_audio:
+                continue
+            results.append({
+                'file': fpath,
+                'start': float(meta['start'][idx]),
+                'end': float(meta['end'][idx]),
+                'score': float(score),
             })
-    if not all_features:
-        typer.echo("No features found for similarity search.")
-        return
-    X = np.stack(all_features)
+            if len(results) >= top_k:
+                break
+    else:
+        typer.echo("No FAISS index found, falling back to brute-force search...")
+        t0 = time_module.time()
+        sidecars_list = all_sidecars(folder)
+        all_features = []
+        meta_list = []
+        for sc in tqdm(sidecars_list, desc="Loading features"):
+            with open(sc, 'r') as f:
+                data = json.load(f)
+            if skip_same and data.get('audio_file') == query_json.get('audio_file'):
+                continue
+            if not data.get('features') or not isinstance(data['features'][0], dict):
+                continue
+            for feat in data['features']:
+                vec = np.asarray(feat['feature'], dtype=np.float32).flatten()
+                n = np.linalg.norm(vec)
+                if n > 0:
+                    vec = vec / n
+                all_features.append(vec)
+                meta_list.append({
+                    'file': data['audio_file'],
+                    'start': feat['start'],
+                    'end': feat['end'],
+                })
 
-    # --- 3. Find nearest neighbors ---
-    nbrs = NearestNeighbors(n_neighbors=min(top_k, len(X)), algorithm='auto').fit(X)
-    distances, indices = nbrs.kneighbors([query_vec])
+        if not all_features:
+            typer.echo("No features found.")
+            return
 
-    # --- 4. Optionally extract and save audio segments ---
+        X = np.stack(all_features).astype(np.float32)
+        dot_scores = X @ query_vec.flatten()
+        top_indices = np.argsort(dot_scores)[::-1][:top_k]
+
+        search_time = time_module.time() - t0
+        typer.echo(f"Brute-force: {len(X)} vectors in {search_time:.1f}s")
+
+        results = []
+        for idx in top_indices:
+            results.append({**meta_list[idx], 'score': float(dot_scores[idx])})
+
+    # Save query audio segment
     if save_audio_matches:
+        import librosa
         os.makedirs(save_audio_matches, exist_ok=True)
-        # Save query segment
-        y_query, sr_file = librosa.load(query_file, sr=sr, mono=False)
-        y_query = ensure_mono(y_query)
+        y_query, _ = librosa.load(query_file, sr=sr, mono=True)
         mid = int(start * sr)
         half = int(duration * sr / 2)
         seg_start = max(0, mid - half)
         seg_end = min(len(y_query), mid + half)
-        segment = y_query[seg_start:seg_end]
-        query_out = os.path.join(
-            save_audio_matches, f"query_{Path(query_file).stem}_{start:.2f}_{duration:.2f}.wav"
-        )
-        sf.write(query_out, segment, sr)
-        typer.echo(f"Saved query segment: {query_out}")
+        query_out = os.path.join(save_audio_matches, f"query_{Path(query_file).stem}_{start:.2f}.wav")
+        sf.write(query_out, y_query[seg_start:seg_end], sr)
+        typer.echo(f"Saved query: {query_out}")
 
-    typer.echo("Most similar segments:")
-    for idx, dist in zip(indices[0], distances[0]):
-        meta = index[idx]
-        fpath = meta['file']
-        t0 = meta['start']
-        t1 = meta['end']
-        typer.echo(f"{fpath} [{t0:.2f}-{t1:.2f}]  distance={dist:.3f}")
+    typer.echo(f"\nTop {len(results)} similar segments:")
+    for rank, r in enumerate(results):
+        typer.echo(f"  {rank + 1}. [{r['start']:.1f}-{r['end']:.1f}s] score={r['score']:.4f}  {r['file']}")
 
         if save_audio_matches:
-            # Load matching audio file, extract the segment for the match window
-            y, sr_match = librosa.load(fpath, sr=sr, mono=False)
-            y = ensure_mono(y)
-            s = int(t0 * sr)
-            e = int(t1 * sr)
-            s = max(0, s)
-            e = min(len(y), e)
-            match_segment = y[s:e]
-            filebase = f"match_{Path(fpath).stem}_{t0:.2f}_{t1:.2f}.wav"
-            match_out = os.path.join(save_audio_matches, filebase)
-            sf.write(match_out, match_segment, sr)
-            typer.echo(f"Saved match segment: {match_out}")
+            import librosa
+            try:
+                y, _ = librosa.load(r['file'], sr=sr, mono=True)
+                s = max(0, int(r['start'] * sr))
+                e = min(len(y), int(r['end'] * sr))
+                filebase = f"match_{rank + 1:02d}_{Path(r['file']).stem}_{r['start']:.1f}.wav"
+                match_out = os.path.join(save_audio_matches, filebase)
+                sf.write(match_out, y[s:e], sr)
+            except Exception as exc:
+                typer.echo(f"    (could not save audio: {exc})")
+
+
+@app.command()
+def benchmark(
+    index_dir: str = typer.Option("data", help="FAISS index directory"),
+    n_queries: int = typer.Option(100, help="Number of random queries"),
+):
+    """Benchmark FAISS query speed and measure self-retrieval accuracy."""
+    import faiss
+
+    idx_path = Path(index_dir)
+    faiss_path = idx_path / 'audio.faiss'
+    if not faiss_path.exists():
+        typer.echo("No FAISS index found. Run build-index first.")
+        raise typer.Exit(1)
+
+    # Load
+    t0 = time_module.time()
+    index = faiss.read_index(str(faiss_path))
+    meta = np.load(str(idx_path / 'audio_meta.npz'))
+    with open(str(idx_path / 'audio_files.json'), 'r') as f:
+        files_list = json.load(f)
+    load_time = time_module.time() - t0
+
+    n_total = index.ntotal
+    dim = 128
+    typer.echo(f"Index: {n_total} vectors, {dim} dims, {len(files_list)} files")
+    typer.echo(f"Load time: {load_time:.3f}s")
+
+    np.random.seed(42)
+    query_indices = np.random.randint(0, n_total, size=n_queries)
+
+    query_vecs = np.zeros((n_queries, dim), dtype=np.float32)
+    for i, qi in enumerate(query_indices):
+        query_vecs[i] = index.reconstruct(int(qi))
+
+    # Single-query latency
+    latencies = []
+    for i in range(n_queries):
+        qv = query_vecs[i:i + 1]
+        t0 = time_module.time()
+        index.search(qv, 10)
+        latencies.append((time_module.time() - t0) * 1000)
+
+    latencies.sort()
+    typer.echo(f"\nQuery latency ({n_queries} queries, top-10):")
+    typer.echo(f"  p50:  {latencies[n_queries // 2]:.2f} ms")
+    typer.echo(f"  p95:  {latencies[int(n_queries * 0.95)]:.2f} ms")
+    typer.echo(f"  p99:  {latencies[int(n_queries * 0.99)]:.2f} ms")
+    typer.echo(f"  mean: {np.mean(latencies):.2f} ms")
+
+    # Batch query
+    t0 = time_module.time()
+    scores, result_indices = index.search(query_vecs, 10)
+    batch_ms = (time_module.time() - t0) * 1000
+    typer.echo(f"  batch ({n_queries} queries): {batch_ms:.1f} ms ({batch_ms / n_queries:.2f} ms/query)")
+
+    # Self-retrieval accuracy
+    self_found = 0
+    same_file_top5 = 0
+    for i in range(n_queries):
+        qi = int(query_indices[i])
+        if result_indices[i][0] == qi:
+            self_found += 1
+        qi_file = meta['file_idx'][qi]
+        for j in range(min(5, len(result_indices[i]))):
+            ridx = result_indices[i][j]
+            if ridx >= 0 and meta['file_idx'][ridx] == qi_file and ridx != qi:
+                same_file_top5 += 1
+                break
+
+    typer.echo(f"\nAccuracy:")
+    typer.echo(f"  Self-retrieval (top-1): {self_found}/{n_queries} ({100 * self_found / n_queries:.1f}%)")
+    typer.echo(f"  Same-file in top-5: {same_file_top5}/{n_queries} ({100 * same_file_top5 / n_queries:.1f}%)")
+
+    top1_scores = scores[:, 0]
+    typer.echo(f"\nScore distribution (top-1, cosine similarity):")
+    typer.echo(f"  min:  {top1_scores.min():.4f}")
+    typer.echo(f"  mean: {top1_scores.mean():.4f}")
+    typer.echo(f"  max:  {top1_scores.max():.4f}")
+
 
 if __name__ == "__main__":
     app()
