@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-import faiss
 import numpy as np
 
 from .config import (
@@ -51,7 +50,7 @@ class AudioDatabase:
         self.index_dir = Path(index_dir)
         self.config_path = config_path
         self._settings: Optional[Dict[str, Any]] = None
-        self.index: Optional[faiss.Index] = None
+        self.index = None  # faiss.Index, lazy-imported
         self.files: List[str] = []
         self.file_idx: Optional[np.ndarray] = None
         self.start: Optional[np.ndarray] = None
@@ -99,6 +98,7 @@ class AudioDatabase:
             return False
 
         t0 = time.time()
+        import faiss
         self.index = faiss.read_index(str(faiss_path))
         meta = np.load(str(d / 'audio_meta.npz'))
         with open(str(d / 'audio_files.json'), 'r') as f:
@@ -350,6 +350,7 @@ class AudioDatabase:
         X = np.stack(all_vecs).astype(np.float32)
         dim = X.shape[1]
 
+        import faiss
         index = faiss.IndexFlatIP(dim)
         index.add(X)
 
@@ -399,6 +400,7 @@ class AudioDatabase:
         """Write FAISS index + metadata to a directory."""
         d = Path(d)
         d.mkdir(parents=True, exist_ok=True)
+        import faiss
         faiss.write_index(index, str(d / 'audio.faiss'))
         np.savez(
             str(d / 'audio_meta.npz'),
@@ -522,6 +524,7 @@ class AudioDatabase:
         X = np.stack(vecs).astype(np.float32)
 
         if self.index is None:
+            import faiss
             self.index = faiss.IndexFlatIP(X.shape[1])
         self.index.add(X)
 
