@@ -45,6 +45,8 @@ class AudioDatabase:
     delegate here — they should contain no business logic of their own.
     """
 
+    CACHE_DIR = '.audiodb'
+
     def __init__(self, index_dir: str = 'data', config_path: str = 'config.toml'):
         self.index_dir = Path(index_dir)
         self.config_path = config_path
@@ -89,19 +91,27 @@ class AudioDatabase:
         if not faiss_path.exists():
             log.warning("No FAISS index at %s", faiss_path)
             return False
+        return self._load_from(self.index_dir)
+
+    def _load_from(self, d: Path) -> bool:
+        faiss_path = d / 'audio.faiss'
+        if not faiss_path.exists():
+            return False
 
         t0 = time.time()
         self.index = faiss.read_index(str(faiss_path))
-        meta = np.load(str(self.index_dir / 'audio_meta.npz'))
-        with open(str(self.index_dir / 'audio_files.json'), 'r') as f:
+        meta = np.load(str(d / 'audio_meta.npz'))
+        with open(str(d / 'audio_files.json'), 'r') as f:
             self.files = json.load(f)
         self.file_idx = meta['file_idx']
         self.start = meta['start']
         self.end = meta['end']
 
         elapsed = time.time() - t0
-        log.info("Loaded index: %d vectors, %d files in %.3fs",
-                 self.n_vectors, self.n_files, elapsed)
+        log.info(
+            "Loaded index from %s: %d vectors, %d files in %.3fs",
+            d, self.n_vectors, self.n_files, elapsed,
+        )
         return True
 
     async def reload(self):
@@ -343,22 +353,28 @@ class AudioDatabase:
         index = faiss.IndexFlatIP(dim)
         index.add(X)
 
-        faiss.write_index(index, str(self.index_dir / 'audio.faiss'))
-        np.savez(
-            str(self.index_dir / 'audio_meta.npz'),
-            file_idx=np.array(file_indices, dtype=np.int32),
-            start=np.array(starts, dtype=np.float32),
-            end=np.array(ends, dtype=np.float32),
+        fi = np.array(file_indices, dtype=np.int32)
+        st = np.array(starts, dtype=np.float32)
+        en = np.array(ends, dtype=np.float32)
+
+        # Save to explicit index_dir
+        self._save_index_to(
+            self.index_dir, index, unique_files, fi, st, en,
         )
-        with open(str(self.index_dir / 'audio_files.json'), 'w') as f:
-            json.dump(unique_files, f)
+
+        # Also cache at <root>/.audiodb/ for fast reload
+        cache = Path(root) / self.CACHE_DIR
+        if str(cache.resolve()) != str(self.index_dir.resolve()):
+            self._save_index_to(
+                cache, index, unique_files, fi, st, en,
+            )
 
         # Update live state
         self.index = index
         self.files = unique_files
-        self.file_idx = np.array(file_indices, dtype=np.int32)
-        self.start = np.array(starts, dtype=np.float32)
-        self.end = np.array(ends, dtype=np.float32)
+        self.file_idx = fi
+        self.start = st
+        self.end = en
 
         elapsed = time.time() - t0
         index_mb = os.path.getsize(
@@ -372,9 +388,24 @@ class AudioDatabase:
             'index_mb': index_mb,
             'build_time': elapsed,
         }
-        log.info("Index built: %d vectors, %d files in %.1fs",
-                 stats['n_vectors'], stats['n_files'], elapsed)
+        log.info(
+            "Index built: %d vectors, %d files in %.1fs",
+            stats['n_vectors'], stats['n_files'], elapsed,
+        )
         return stats
+
+    @staticmethod
+    def _save_index_to(d, index, files, file_idx, start, end):
+        """Write FAISS index + metadata to a directory."""
+        d = Path(d)
+        d.mkdir(parents=True, exist_ok=True)
+        faiss.write_index(index, str(d / 'audio.faiss'))
+        np.savez(
+            str(d / 'audio_meta.npz'),
+            file_idx=file_idx, start=start, end=end,
+        )
+        with open(str(d / 'audio_files.json'), 'w') as f:
+            json.dump(files, f)
 
     # --- Add to live index ---
 
