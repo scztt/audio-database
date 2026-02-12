@@ -5,7 +5,7 @@
 groups = ["default"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:1f7c00a5db8f7ec1c54e07527fac4485a8bb276f3168a3456996ac490cf97a0f"
+content_hash = "sha256:00a01247a081bb6696744d271ad516a64b417d8839db84d2e48c9ea30a2a6d31"
 
 [[metadata.targets]]
 requires_python = "==3.13.*"
@@ -1870,21 +1870,6 @@ dependencies = [
 files = [
     {file = "typer_slim-0.23.0-py3-none-any.whl", hash = "sha256:1d693daf22d998a7b1edab8413cdcb8af07254154ce3956c1664dc11b01e2f8b"},
     {file = "typer_slim-0.23.0.tar.gz", hash = "sha256:be8b60243df27cfee444c6db1b10a85f4f3e54d940574f31a996f78aa35a8254"},
-]
-
-[[package]]
-name = "typer"
-version = "0.23.0"
-extras = ["all"]
-requires_python = ">=3.9"
-summary = "Typer, build great CLIs. Easy to code. Based on Python type hints."
-groups = ["default"]
-dependencies = [
-    "typer==0.23.0",
-]
-files = [
-    {file = "typer-0.23.0-py3-none-any.whl", hash = "sha256:79f4bc262b6c37872091072a3cb7cb6d7d79ee98c0c658b4364bdcde3c42c913"},
-    {file = "typer-0.23.0.tar.gz", hash = "sha256:d8378833e47ada5d3d093fa20c4c63427cc4e27127f6b349a6c359463087d8cc"},
 ]
 
 [[package]]

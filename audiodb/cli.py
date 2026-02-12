@@ -56,7 +56,7 @@ def _duration_progress_bar(desc="Analyzing"):
     """
     bar = tqdm(desc=desc, unit="s", bar_format=(
         "{desc}: {percentage:3.0f}%|{bar}| "
-        "{n:.0f}/{total:.0f}s audio "
+        "{n:.0f}/~{total:.0f}s audio "
         "[{elapsed}<{remaining}, {rate_fmt}, {postfix}]"
     ))
     def on_progress(cur, total, msg, **kwargs):

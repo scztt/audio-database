@@ -758,10 +758,13 @@ class AudioDatabase:
         pool_k: int = 75,
         scale: str = '2s',
         mode: str = 'average',
+        seed: Optional[int] = None,
+        no_repeats: bool = True,
     ) -> List[Dict[str, Any]]:
         """Interpolate between two sounds using score fusion.
 
         source_a/b: (file_path, time_seconds)
+        no_repeats: exclude previously picked segments from the pool.
         Returns list of {file, start, end, score, step, t}.
         """
         models = models or ['vggish', 'mel']
@@ -782,6 +785,8 @@ class AudioDatabase:
             vecs_a, vecs_b, n_steps, models, weights,
             pool_k, scale, mode,
             exclude_files={source_a[0], source_b[0]},
+            seed=seed,
+            no_repeats=no_repeats,
         )
 
     def _interpolate_sync(
@@ -795,25 +800,37 @@ class AudioDatabase:
         scale: str,
         mode: str,
         exclude_files: set,
+        seed: Optional[int] = None,
+        no_repeats: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Sync implementation of interpolation."""
+        """Sync implementation of interpolation.
+
+        Uses weighted stochastic pick from the adaptive-K pool and
+        Floyd-Steinberg error diffusion: after each pick, the error
+        between ideal slerp vector and actual matched vector is
+        accumulated and added to the next step's query. This naturally
+        prevents repeats by pushing queries away from recently-picked
+        regions.
+        """
+        rng = np.random.default_rng(seed)
+
         # Vectors are already normalized by _get_search_vector
         norm_a = {m: v for m, v in vecs_a.items()}
         norm_b = {m: v for m, v in vecs_b.items()}
 
-        # Calibrate margins at t=0.25, 0.5, 0.75 per model
+        # Calibrate single margin per model (applied via half-sine envelope)
         margins = {}
         for model in models:
             key = _index_key(model, scale, mode)
             idx = self.indexes.get(key)
             if idx is None:
                 continue
-            margins[model] = _calibrate_margins(
+            margins[model] = _calibrate_margin(
                 idx, norm_a[model], norm_b[model],
                 pool_k, exclude_files,
             )
 
-        # Error accumulators per model (dimension matches the index)
+        # Floyd-Steinberg error accumulators per model
         errors = {}
         for model in models:
             key = _index_key(model, scale, mode)
@@ -821,8 +838,8 @@ class AudioDatabase:
             dim = idx.dim if idx else 128
             errors[model] = np.zeros(dim, dtype=np.float32)
 
-        rng = np.random.default_rng(42)
         path = []
+        used_segments = set() if no_repeats else None
         steps_t = [i / n_steps for i in range(n_steps + 1)]
 
         for si, t in enumerate(steps_t):
@@ -836,21 +853,37 @@ class AudioDatabase:
                 ideal_vecs[model] = ideal
                 query_vecs[model] = ideal + errors[model]
 
-            # Fused search with current queries
+            # Fused search with weighted stochastic pick
             result = self._search_fused_step(
                 query_vecs, models, weights, scale, mode,
                 pool_k, exclude_files, margins, t, rng,
+                used_segments,
             )
 
             if result is None:
                 continue
 
+            if used_segments is not None:
+                used_segments.add((result['file'], result['start']))
             result['step'] = si
             result['t'] = t
 
-            # Update error accumulators
-            # @TODO: reconstruct matched vectors from index for error update
-            # For now, error accumulation is approximate
+            # Floyd-Steinberg error diffusion: reconstruct matched
+            # vectors and accumulate difference from ideal.
+            # Damp to 7/16 (F-S forward-neighbor coefficient) to
+            # prevent ping-pong oscillation from 100% error transfer.
+            model_vis = result.pop('_model_vis', {})
+            for model in models:
+                vi = model_vis.get(model)
+                if vi is None:
+                    continue
+                key = _index_key(model, scale, mode)
+                idx = self.indexes.get(key)
+                if idx is None:
+                    continue
+                matched = idx.index.reconstruct(int(vi))
+                errors[model] = (7.0 / 16.0) * (ideal_vecs[model] - matched)
+
             path.append(result)
 
         return path
@@ -864,12 +897,25 @@ class AudioDatabase:
         mode: str,
         pool_k: int,
         exclude_files: set,
-        margins: Dict[str, Dict[float, float]],
+        margins: Dict[str, float],
         t: float,
         rng: np.random.Generator,
+        used_segments: Optional[set] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Single fused search step for interpolation with softmax pick."""
-        pools_by_model = {}
+        """Single fused search step for interpolation.
+
+        Searches each model, forms adaptive-K pools with half-sine
+        margin envelope. Previously used segments (in used_segments)
+        are excluded from the pool to prevent repeats.
+
+        Picks from the pool using score-weighted softmax (stochastic).
+        Returns per-model vector indices in '_model_vis' for Floyd-
+        Steinberg error diffusion by the caller.
+        """
+
+        # Fetch candidates from each model (one FAISS query each)
+        candidates_by_model = {}
+        best_by_model = {}
 
         for model, weight in zip(models, weights):
             key = _index_key(model, scale, mode)
@@ -886,7 +932,7 @@ class AudioDatabase:
             search_k = min(500, idx.n_vectors)
             scores, indices = idx.index.search(query, search_k)
 
-            # Filter candidates
+            # Filter candidates — track vector index per model
             candidates = {}
             for vi, score in zip(indices[0], scores[0]):
                 if vi < 0:
@@ -899,75 +945,112 @@ class AudioDatabase:
                     'file': fpath,
                     'start': float(idx.start[vi]),
                     'end': float(idx.end[vi]),
+                    'vi': int(vi),
                 }
 
             if not candidates:
                 continue
 
-            # Form pool using interpolated margin
-            margin = _interpolate_margin(margins.get(model, {}), t)
             all_scores = sorted(
                 [c['score'] for c in candidates.values()], reverse=True,
             )
-            best = all_scores[0]
-            pool = {
-                vi: c for vi, c in candidates.items()
-                if c['score'] >= best - margin
-            }
+            best_by_model[model] = all_scores[0]
+            candidates_by_model[model] = (candidates, weight)
 
-            # Normalize to [0, 1]
-            pool_scores = [c['score'] for c in pool.values()]
-            s_max, s_min = max(pool_scores), min(pool_scores)
-            spread = s_max - s_min
-            if spread < 1e-8:
-                for c in pool.values():
-                    c['norm_score'] = 1.0
-            else:
-                for c in pool.values():
-                    c['norm_score'] = (c['score'] - s_min) / spread
-
-            pools_by_model[model] = (pool, weight)
-
-        if not pools_by_model:
+        if not candidates_by_model:
             return None
 
-        # Union and fuse
-        fused = {}
-        for model, (pool, weight) in pools_by_model.items():
-            for vi, c in pool.items():
-                join_key = (c['file'], c['start'])
-                if join_key not in fused:
-                    fused[join_key] = {
-                        'file': c['file'],
-                        'start': c['start'],
-                        'end': c['end'],
-                        'fused_score': 0.0,
-                    }
-                fused[join_key]['fused_score'] += weight * c['norm_score']
+        # Try with increasing margin multipliers until we find unused segments
+        base_margin_t = {
+            model: _margin_envelope(margins.get(model, 0.0), t)
+            for model in candidates_by_model
+        }
+
+        for margin_mult in (1.0, 2.0, 4.0, 1e6):
+            pools_by_model = {}
+            for model, (candidates, weight) in candidates_by_model.items():
+                margin = base_margin_t[model] * margin_mult
+                best = best_by_model[model]
+                pool = {
+                    vi: c for vi, c in candidates.items()
+                    if c['score'] >= best - margin
+                }
+
+                if not pool:
+                    continue
+
+                # Normalize to [0, 1] for fusion weighting
+                pool_scores = [c['score'] for c in pool.values()]
+                s_max, s_min = max(pool_scores), min(pool_scores)
+                spread = s_max - s_min
+                if spread < 1e-8:
+                    for c in pool.values():
+                        c['norm_score'] = 1.0
+                else:
+                    for c in pool.values():
+                        c['norm_score'] = (c['score'] - s_min) / spread
+
+                pools_by_model[model] = (pool, weight)
+
+            if not pools_by_model:
+                continue
+
+            # Union and fuse — track both fused score and per-model vis
+            fused = {}
+            for model, (pool, weight) in pools_by_model.items():
+                for vi, c in pool.items():
+                    join_key = (c['file'], c['start'])
+                    if join_key not in fused:
+                        fused[join_key] = {
+                            'file': c['file'],
+                            'start': c['start'],
+                            'end': c['end'],
+                            'fused_score': 0.0,
+                            'raw_score': 0.0,
+                            'model_vis': {},
+                        }
+                    fused[join_key]['fused_score'] += weight * c['norm_score']
+                    fused[join_key]['raw_score'] += weight * c['score']
+                    fused[join_key]['model_vis'][model] = c['vi']
+
+            # Remove already-used segments
+            if used_segments:
+                fused = {k: v for k, v in fused.items() if k not in used_segments}
+
+            if fused:
+                break  # found unused candidates
 
         if not fused:
             return None
 
-        # Softmax weighted pick
+        # Weighted stochastic pick using softmax on fused scores
         items = list(fused.values())
         scores_arr = np.array([it['fused_score'] for it in items])
-        score_range = scores_arr.max() - scores_arr.min()
-        if score_range > 1e-8:
-            temperature = score_range / 3.0
-            logits = (scores_arr - scores_arr.max()) / temperature
+
+        if len(items) == 1:
+            choice = 0
+        else:
+            # Temperature = score spread / 3 gives ~5% chance to worst item
+            temp = max((scores_arr.max() - scores_arr.min()) / 3.0, 1e-8)
+            logits = (scores_arr - scores_arr.max()) / temp
             probs = np.exp(logits)
             probs /= probs.sum()
-        else:
-            probs = np.ones(len(items)) / len(items)
+            choice = int(rng.choice(len(items), p=probs))
 
-        choice = rng.choice(len(items), p=probs)
         pick = items[choice]
+
+        # Pool diagnostics
+        raw_scores = np.array([it['raw_score'] for it in items])
 
         return {
             'file': pick['file'],
             'start': pick['start'],
             'end': pick['end'],
-            'score': pick['fused_score'],
+            'score': pick['raw_score'],
+            'pool_size': len(items),
+            'pool_score_min': float(raw_scores.min()),
+            'pool_score_max': float(raw_scores.max()),
+            '_model_vis': pick['model_vis'],
         }
 
     # ================================================================
@@ -1286,15 +1369,21 @@ def _slerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
     return (v / norm).astype(np.float32) if norm > 0 else v.astype(np.float32)
 
 
-def _calibrate_margins(
+def _calibrate_margin(
     idx: IndexData,
     vec_a: np.ndarray,
     vec_b: np.ndarray,
     target_k: int,
     exclude_files: set,
-) -> Dict[float, float]:
-    """Calibrate adaptive-K margin at t=0.25, 0.5, 0.75."""
-    margins = {}
+) -> float:
+    """Calibrate adaptive-K margin: single value from probes at t=0.25, 0.5, 0.75.
+
+    Returns the mean score-range needed to capture target_k candidates,
+    averaged across the three probe points. Applied via half-sine envelope
+    by _margin_envelope().
+    """
+    sample_margins = []
+
     for t in [0.25, 0.5, 0.75]:
         query = _slerp(vec_a, vec_b, t).reshape(1, -1)
 
@@ -1311,30 +1400,19 @@ def _calibrate_margins(
             filtered.append(float(score))
 
         if not filtered:
-            margins[t] = 0.01
+            sample_margins.append(0.0)
         elif len(filtered) < target_k:
-            margins[t] = max(filtered[0] - filtered[-1], 1e-6)
+            sample_margins.append(max(filtered[0] - filtered[-1], 0.0))
         else:
-            margins[t] = max(filtered[0] - filtered[target_k - 1], 1e-6)
+            sample_margins.append(max(filtered[0] - filtered[target_k - 1], 0.0))
 
-    return margins
+    return sum(sample_margins) / len(sample_margins) if sample_margins else 0.0
 
 
-def _interpolate_margin(margins: Dict[float, float], t: float) -> float:
-    """Linearly interpolate between calibrated margins."""
-    if not margins:
-        return 0.01
-    if t <= 0.25:
-        return margins.get(0.25, 0.01)
-    elif t <= 0.5:
-        frac = (t - 0.25) / 0.25
-        m1 = margins.get(0.25, 0.01)
-        m2 = margins.get(0.5, 0.01)
-        return m1 * (1 - frac) + m2 * frac
-    elif t <= 0.75:
-        frac = (t - 0.5) / 0.25
-        m1 = margins.get(0.5, 0.01)
-        m2 = margins.get(0.75, 0.01)
-        return m1 * (1 - frac) + m2 * frac
-    else:
-        return margins.get(0.75, 0.01)
+def _margin_envelope(margin: float, t: float) -> float:
+    """Half-sine envelope: margin * sin(π * t).
+
+    Gives 0 at t=0 and t=1 (exact endpoint matches), full margin at
+    t=0.5, and fast ramp-up from the endpoints (~31% at t=0.1).
+    """
+    return margin * np.sin(np.pi * t)
