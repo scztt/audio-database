@@ -533,96 +533,26 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
     return blended.astype(np.float32)
 
 
-# Named variants using the parameterized core
-def cepwipe_down_linear(a, b, sr):
-    """Wipe DOWN, linear sweep (same as energycon, for comparison)."""
-    return cepwipe_core(a, b, sr, direction='down', curve_power=1.0)
-
-def cepwipe_down_quad(a, b, sr):
-    """Wipe DOWN, quadratic — perceptually more even transition."""
-    return cepwipe_core(a, b, sr, direction='down', curve_power=2.0)
-
-def cepwipe_down_cubic(a, b, sr):
-    """Wipe DOWN, cubic — even more time on low-quefrency region."""
-    return cepwipe_core(a, b, sr, direction='down', curve_power=3.0)
-
-def cepwipe_up_linear(a, b, sr):
-    """Wipe UP, linear — B's envelope arrives first, A's fine structure lingers."""
-    return cepwipe_core(a, b, sr, direction='up', curve_power=1.0)
-
-def cepwipe_up_quad(a, b, sr):
-    """Wipe UP, quadratic — B's envelope arrives first, perceptually even."""
-    return cepwipe_core(a, b, sr, direction='up', curve_power=2.0)
-
-
-# --- Current best candidates ---
-# All use n_fft=1024 (better temporal response, confirmed by listening)
-# "down" uses ease_out (lingers on low quefrency at END)
-# "up" uses ease_in (lingers on low quefrency at START)
-# "natural" phase: from complex crossfade, inherently coherent
+# --- Settled defaults ---
+# n_fft=1024, taper=64, matched phase, ease_out p3 (down) / ease_in p3 (up)
+# All params exposed to caller for creative control.
 
 _FFT = 1024
 _HOP = 256
+_TAPER = 64
+_CURVE = 3.0
 
-def cepwipe_dn_nat_t16(a, b, sr):
-    """Down eo3, taper=16, natural phase, n_fft=1024."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='down', curve_type='ease_out', curve_power=3.0,
-                        taper=16, phase_mode='natural')
+def cepwipe_down(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe DOWN — A's envelope lingers, B's fine structure arrives first."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode)
 
-def cepwipe_dn_nat_t32(a, b, sr):
-    """Down eo3, taper=32, natural phase, n_fft=1024."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='down', curve_type='ease_out', curve_power=3.0,
-                        taper=32, phase_mode='natural')
-
-def cepwipe_dn_pf_t16(a, b, sr):
-    """Down eo3, taper=16, perfreq phase (for comparison)."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='down', curve_type='ease_out', curve_power=3.0,
-                        taper=16, phase_mode='perfreq')
-
-def cepwipe_up_nat_t16(a, b, sr):
-    """Up ease-in p3, taper=16, natural phase."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='up', curve_type='ease_in', curve_power=3.0,
-                        taper=16, phase_mode='natural')
-
-def cepwipe_up_nat_t32(a, b, sr):
-    """Up ease-in p3, taper=32, natural phase."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='up', curve_type='ease_in', curve_power=3.0,
-                        taper=32, phase_mode='natural')
-
-
-# --- Matched phase variants (phase tracks cepstral mask ratio) ---
-
-def cepwipe_dn_matched_t16(a, b, sr):
-    """Down eo3, taper=16, matched phase — phase tracks magnitude."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='down', curve_type='ease_out', curve_power=3.0,
-                        taper=16, phase_mode='matched')
-
-def cepwipe_up_matched_t16(a, b, sr):
-    """Up ease-in p3, taper=16, matched phase — phase tracks magnitude."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='up', curve_type='ease_in', curve_power=3.0,
-                        taper=16, phase_mode='matched')
-
-
-# --- Steered phase variants (quiet bins steer fast, loud bins slow) ---
-
-def cepwipe_dn_steered_t16(a, b, sr):
-    """Down eo3, taper=16, steered phase — magnitude-aware phase convergence."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='down', curve_type='ease_out', curve_power=3.0,
-                        taper=16, phase_mode='steered')
-
-def cepwipe_up_steered_t16(a, b, sr):
-    """Up ease-in p3, taper=16, steered phase — magnitude-aware phase convergence."""
-    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
-                        direction='up', curve_type='ease_in', curve_power=3.0,
-                        taper=16, phase_mode='steered')
+def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe UP — B's envelope arrives first, A's fine structure lingers."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='up', curve_type='ease_in', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode)
 
 
 # ---------- Per-bin energy-capped cepstral wipe ----------
@@ -811,33 +741,15 @@ def test_numerical_issues():
     print()
 
 
-def _mk(fft, tap):
-    hop = fft // 4
-    return lambda a, b, sr, _f=fft, _h=hop, _t=tap: cepwipe_core(
-        a, b, sr, n_fft=_f, hop_length=_h,
-        direction='down', curve_type='ease_out', curve_power=3.0,
-        taper=_t, phase_mode='matched')
+def _hann_crossfade(a, b, sr):
+    n = min(len(a), len(b))
+    t = np.linspace(0, 1, n, dtype=np.float32)
+    return a[:n] * (1 - t) + b[:n] * t
 
 METHODS = {
-    'hann': lambda a, b, sr: a[:min(len(a),len(b))] * (1 - np.linspace(0,1,min(len(a),len(b)),dtype=np.float32)) + b[:min(len(a),len(b))] * np.linspace(0,1,min(len(a),len(b)),dtype=np.float32),
-    # Taper sweep at FFT=512 (half=256 cepstral bins)
-    'f512_t0':   _mk(512, 0),
-    'f512_t2':   _mk(512, 2),
-    'f512_t4':   _mk(512, 4),
-    'f512_t8':   _mk(512, 8),
-    'f512_t16':  _mk(512, 16),
-    'f512_t32':  _mk(512, 32),
-    'f512_t64':  _mk(512, 64),
-    'f512_t128': _mk(512, 128),
-    # Taper sweep at FFT=4096 (half=2048 cepstral bins)
-    'f4k_t0':    _mk(4096, 0),
-    'f4k_t2':    _mk(4096, 2),
-    'f4k_t4':    _mk(4096, 4),
-    'f4k_t8':    _mk(4096, 8),
-    'f4k_t16':   _mk(4096, 16),
-    'f4k_t32':   _mk(4096, 32),
-    'f4k_t64':   _mk(4096, 64),
-    'f4k_t128':  _mk(4096, 128),
+    'hann': _hann_crossfade,
+    'cepwipe_down': lambda a, b, sr: cepwipe_down(a, b, sr),
+    'cepwipe_up':   lambda a, b, sr: cepwipe_up(a, b, sr),
 }
 
 
