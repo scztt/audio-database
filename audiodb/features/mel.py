@@ -41,8 +41,13 @@ def mel_features(y, sr, window_s, hop_s,
     """
     import librosa
 
-    if len(y) < int(sr * 0.5):
+    if len(y) < int(sr * 0.1):
         return []
+
+    # Zero-pad short audio to at least one full window
+    min_samples = int(window_s * sr)
+    if len(y) < min_samples:
+        y = np.pad(y, (0, min_samples - len(y)))
 
     # Compute full mel spectrogram
     mel_spec = librosa.feature.melspectrogram(
