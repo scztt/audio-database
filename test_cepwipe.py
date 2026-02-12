@@ -20,24 +20,24 @@ OUTPUT.mkdir(exist_ok=True)
 FILE_A = SOUNDS_ROOT + "bowls/balls.flac"
 FILE_B = SOUNDS_ROOT + "noise/autechre.flac"
 
-# Test pairs — closer in character for more audible morphs
+# Test pairs — fresh set for taper sweep
 PAIRS_TEST = [
-    # Two vocal tracks: Bowie ↔ Whitney
-    (SOUNDS_ROOT + "11-The Bewlay Brothers.mp3", 90.0,
-     SOUNDS_ROOT + "WHITNEY-FULL.wav", 30.0,
-     "bowie_whitney"),
-    # Two textural/ambient: bowls ↔ church bells
-    (SOUNDS_ROOT + "bowls/balls.flac", 10.0,
-     SOUNDS_ROOT + "angelvox/212037__vonfleisch__church-bells-borgweg-hamburg-germany-25th-december-christmas.wav", 5.0,
-     "bowls_bells"),
-    # Pop vocal ↔ choral
-    (SOUNDS_ROOT + "WHITNEY-FULL.wav", 60.0,
-     SOUNDS_ROOT + "angelvox/O ihr Zartlichen-slow.wav", 200.0,
-     "whitney_choir"),
-    # Rock ↔ electronic bass
-    (SOUNDS_ROOT + "purple_haze.wav", 15.0,
-     SOUNDS_ROOT + "skrillex-rumble.flac", 30.0,
-     "haze_skrillex"),
+    # Cheerful pop ↔ dark/heavy
+    (SOUNDS_ROOT + "Beach Boys - Kokomo.flac", 60.0,
+     SOUNDS_ROOT + "DieSlow.wav", 30.0,
+     "kokomo_dieslow"),
+    # A cappella vocal ↔ ghostly/haunted vocal
+    (SOUNDS_ROOT + "Kevin Blechdom sings Song To The Siren Multi-track A Cappella-13224473.mp3", 30.0,
+     SOUNDS_ROOT + "angelvox/haunt.wav", 30.0,
+     "blechdom_haunt"),
+    # Atmospheric ↔ German pop vocal
+    (SOUNDS_ROOT + "Pale Star.wav", 60.0,
+     SOUNDS_ROOT + "Herz an Herz.wav", 60.0,
+     "palestar_herz"),
+    # Metallic percussion ↔ bass solo
+    (SOUNDS_ROOT + "bowls/rattle.flac", 10.0,
+     SOUNDS_ROOT + "vanhalen/BassSolo.flac", 60.0,
+     "rattle_bass"),
 ]
 
 
@@ -399,9 +399,11 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
            blend zone in quefrency domain = smoother spectral transitions.
 
     phase_mode:
+      'steered'  — per-bin magnitude-aware steering. Quiet bins race ahead to
+                   B's phase (inaudible), loud bins follow slowly (coherent).
+                   Reduces mid-transition phaseyness while maintaining endpoints.
       'matched'  — complex crossfade weighted by cepstral mask ratio. Phase
-                   tracks magnitude: where the cepstral wipe has 99% B, phase
-                   is 99% B too. Eliminates the endpoint mismatch. RECOMMENDED.
+                   tracks magnitude uniformly (same scalar for all bins).
       'natural'  — complex crossfade with linear t. Phase-magnitude mismatch
                    with non-linear curves (phase cut at transition endpoints).
       'perfreq'  — per-frequency: weight A/B phase by log-mag distance.
@@ -487,11 +489,23 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
             merged_mag = merged_mag * scale
 
         # --- Phase blending ---
-        if phase_mode == 'matched':
+        if phase_mode == 'steered':
+            # Magnitude-aware phase steering: quiet bins race ahead to B's
+            # phase (inaudible change), loud bins follow slowly (stay coherent).
+            # a_frac = global cepstral blend ratio (how much A is in the magnitude)
+            a_frac = np.mean(mask[:half + 1])
+            # Per-bin relative magnitude: 0 = quiet, 1 = loudest in frame
+            rel_mag = merged_mag / (np.max(merged_mag) + eps)
+            # Softness prevents division-by-zero; higher = less aggressive steering
+            softness = 0.1
+            # Per-bin A fraction: loud bins stay closer to a_frac (slow),
+            # quiet bins get pushed toward 0 (more B phase, faster convergence)
+            per_bin_a = a_frac ** (1.0 / (rel_mag + softness))
+            # Complex crossfade with per-bin weighting
+            weighted = per_bin_a * A[:, t_idx] + (1.0 - per_bin_a) * B[:, t_idx]
+            phase = np.angle(weighted)
+        elif phase_mode == 'matched':
             # Complex crossfade weighted by cepstral mask ratio (not linear t).
-            # Key insight: phase must track magnitude. Where the cepstral wipe
-            # has magnitude at 99% B, phase should be 99% B too. Using linear t
-            # creates a mismatch (e.g., t=0.9 but mask says 99.9% B for down+ease_out).
             a_frac = np.mean(mask[:half + 1])
             weighted = a_frac * A[:, t_idx] + (1.0 - a_frac) * B[:, t_idx]
             phase = np.angle(weighted)
@@ -594,6 +608,21 @@ def cepwipe_up_matched_t16(a, b, sr):
     return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
                         direction='up', curve_type='ease_in', curve_power=3.0,
                         taper=16, phase_mode='matched')
+
+
+# --- Steered phase variants (quiet bins steer fast, loud bins slow) ---
+
+def cepwipe_dn_steered_t16(a, b, sr):
+    """Down eo3, taper=16, steered phase — magnitude-aware phase convergence."""
+    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
+                        direction='down', curve_type='ease_out', curve_power=3.0,
+                        taper=16, phase_mode='steered')
+
+def cepwipe_up_steered_t16(a, b, sr):
+    """Up ease-in p3, taper=16, steered phase — magnitude-aware phase convergence."""
+    return cepwipe_core(a, b, sr, n_fft=_FFT, hop_length=_HOP,
+                        direction='up', curve_type='ease_in', curve_power=3.0,
+                        taper=16, phase_mode='steered')
 
 
 # ---------- Per-bin energy-capped cepstral wipe ----------
@@ -782,14 +811,33 @@ def test_numerical_issues():
     print()
 
 
+def _mk(fft, tap):
+    hop = fft // 4
+    return lambda a, b, sr, _f=fft, _h=hop, _t=tap: cepwipe_core(
+        a, b, sr, n_fft=_f, hop_length=_h,
+        direction='down', curve_type='ease_out', curve_power=3.0,
+        taper=_t, phase_mode='matched')
+
 METHODS = {
     'hann': lambda a, b, sr: a[:min(len(a),len(b))] * (1 - np.linspace(0,1,min(len(a),len(b)),dtype=np.float32)) + b[:min(len(a),len(b))] * np.linspace(0,1,min(len(a),len(b)),dtype=np.float32),
-    # Matched phase (phase tracks cepstral mask ratio) — fixes endpoint mismatch
-    'dn_matched16': cepwipe_dn_matched_t16,  # down, matched phase, taper=16
-    'up_matched16': cepwipe_up_matched_t16,  # up, matched phase, taper=16
-    # Natural phase (for A/B comparison — has phase cut at endpoints)
-    'dn_nat16': cepwipe_dn_nat_t16,          # down, natural phase, taper=16
-    'up_nat16': cepwipe_up_nat_t16,           # up, natural phase, taper=16
+    # Taper sweep at FFT=512 (half=256 cepstral bins)
+    'f512_t0':   _mk(512, 0),
+    'f512_t2':   _mk(512, 2),
+    'f512_t4':   _mk(512, 4),
+    'f512_t8':   _mk(512, 8),
+    'f512_t16':  _mk(512, 16),
+    'f512_t32':  _mk(512, 32),
+    'f512_t64':  _mk(512, 64),
+    'f512_t128': _mk(512, 128),
+    # Taper sweep at FFT=4096 (half=2048 cepstral bins)
+    'f4k_t0':    _mk(4096, 0),
+    'f4k_t2':    _mk(4096, 2),
+    'f4k_t4':    _mk(4096, 4),
+    'f4k_t8':    _mk(4096, 8),
+    'f4k_t16':   _mk(4096, 16),
+    'f4k_t32':   _mk(4096, 32),
+    'f4k_t64':   _mk(4096, 64),
+    'f4k_t128':  _mk(4096, 128),
 }
 
 
