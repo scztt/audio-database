@@ -213,32 +213,9 @@ def _vggish_features_from_audio(y, sr, window, hop):
         return result
 
 
-def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
-    """Analyze an audio file, return dict for sidecar storage.
-
-    Matches the common feature extractor interface.
-    Vectors are raw (pre-normalization).
-
-    Returns:
-        {
-            'settings_hash': str,
-            'sample_rate': int,
-            'window': float,
-            'hop': float,
-            'dim': int,
-            'vectors': list[list[float]],
-            'starts': list[float],
-            'ends': list[float],
-        }
-    """
-    import librosa
-    y, sr = librosa.load(str(audio_path), sr=sample_rate, mono=True)
-
+def analyze_from_array(y, sr, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
+    """Analyze pre-loaded audio array. Same return format as analyze_file."""
     features = _vggish_features_from_audio(y, sr, window, hop)
-
-    del y
-    gc.collect()
-
     return {
         'settings_hash': _compute_settings_hash(sample_rate, window, hop),
         'sample_rate': sample_rate,
@@ -249,6 +226,16 @@ def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
         'starts': [f['start'] for f in features],
         'ends': [f['end'] for f in features],
     }
+
+
+def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
+    """Analyze an audio file, return dict for sidecar storage."""
+    import librosa
+    y, sr = librosa.load(str(audio_path), sr=sample_rate, mono=True)
+    result = analyze_from_array(y, sr, window=window, hop=hop, sample_rate=sample_rate)
+    del y
+    gc.collect()
+    return result
 
 
 # --- Legacy interface (used by current database.py) ---

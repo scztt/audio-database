@@ -92,38 +92,14 @@ def mel_features(y, sr, window_s, hop_s,
     return results
 
 
-def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000,
-                 n_fft=DEFAULT_N_FFT, mel_hop=DEFAULT_MEL_HOP,
-                 n_mels=DEFAULT_N_MELS, **kwargs):
-    """Analyze an audio file, return dict for sidecar storage.
-
-    Matches the common feature extractor interface.
-    Vectors are raw (pre-normalization).
-
-    Returns:
-        {
-            'settings_hash': str,
-            'sample_rate': int,
-            'window': float,
-            'hop': float,
-            'dim': int,
-            'vectors': list[list[float]],
-            'starts': list[float],
-            'ends': list[float],
-        }
-    """
-    import librosa
-
-    y, sr = librosa.load(str(audio_path), sr=sample_rate, mono=True)
-
+def analyze_from_array(y, sr, window=1.0, hop=0.5, sample_rate=16000,
+                       n_fft=DEFAULT_N_FFT, mel_hop=DEFAULT_MEL_HOP,
+                       n_mels=DEFAULT_N_MELS, **kwargs):
+    """Analyze pre-loaded audio array. Same return format as analyze_file."""
     features = mel_features(
         y, sr, window, hop,
         n_fft=n_fft, mel_hop=mel_hop, n_mels=n_mels,
     )
-
-    del y
-    gc.collect()
-
     return {
         'settings_hash': _compute_settings_hash(
             sample_rate, window, hop, n_fft, mel_hop, n_mels,
@@ -136,3 +112,18 @@ def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000,
         'starts': [f['start'] for f in features],
         'ends': [f['end'] for f in features],
     }
+
+
+def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000,
+                 n_fft=DEFAULT_N_FFT, mel_hop=DEFAULT_MEL_HOP,
+                 n_mels=DEFAULT_N_MELS, **kwargs):
+    """Analyze an audio file, return dict for sidecar storage."""
+    import librosa
+    y, sr = librosa.load(str(audio_path), sr=sample_rate, mono=True)
+    result = analyze_from_array(
+        y, sr, window=window, hop=hop, sample_rate=sample_rate,
+        n_fft=n_fft, mel_hop=mel_hop, n_mels=n_mels,
+    )
+    del y
+    gc.collect()
+    return result
