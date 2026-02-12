@@ -157,11 +157,16 @@ class AudioDatabase:
         Loads audio once, runs each model sequentially, writes sidecar.
         Runs in a thread via asyncio.to_thread from analyze().
         """
+        import warnings
+
         import librosa
 
-        # Load audio once
+        # Load audio once (suppress audioread fallback warnings)
         sample_rate = MODEL_CONFIGS[models[0]]['sample_rate']
-        y, sr = librosa.load(str(fpath), sr=sample_rate, mono=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            warnings.simplefilter("ignore", FutureWarning)
+            y, sr = librosa.load(str(fpath), sr=sample_rate, mono=True)
 
         for model_name in models:
             config = MODEL_CONFIGS[model_name]
@@ -177,6 +182,9 @@ class AudioDatabase:
                 **extra,
             )
             update_sidecar(fpath, model_name, result)
+            del result
+
+        del y
 
     async def analyze_file(
         self, audio_path: str,

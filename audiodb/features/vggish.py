@@ -143,10 +143,17 @@ def vggish_features(y, sr, win_s, hop_s):
         splits.append(ex.shape[0])
 
     examples_batch = np.concatenate(examples, axis=0)
+    del segments, examples  # free before GPU work
 
     with torch.no_grad():
         input_tensor = torch.from_numpy(examples_batch).to(device)
         feats = model(input_tensor).detach().cpu().numpy()
+        del input_tensor
+        # Flush MPS tensor cache to prevent memory accumulation
+        if device.type == 'mps':
+            torch.mps.empty_cache()
+
+    del examples_batch
 
     if feats.ndim == 1:
         feats = feats[None, :]
