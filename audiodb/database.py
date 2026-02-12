@@ -508,23 +508,22 @@ class AudioDatabase:
         if len(vecs) == 0:
             return None
 
-        # Normalize
+        # Compute normalization parameters (build-only: fit on training data)
         mel_mean = None
         if model == 'mel':
-            mel_mean = vecs.mean(axis=0)
-            vecs = vecs - mel_mean
+            mel_mean = vecs.mean(axis=0).astype(np.float32)
 
-        # PCA for concat2
         pca_matrix = None
         pca_mean = None
         if mode == 'concat2':
-            vecs, pca_matrix, pca_mean = _apply_pca(vecs, target_variance=0.95)
+            # PCA must be fit on mel-centered data (if mel)
+            fit_vecs = vecs - mel_mean if mel_mean is not None else vecs
+            _, pca_matrix, pca_mean = _apply_pca(fit_vecs, target_variance=0.95)
 
-        # L2 normalize
-        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        vecs = vecs / norms
-        vecs = vecs.astype(np.float32)
+        # Apply normalization (shared with query path)
+        vecs = _normalize_for_search(
+            vecs, model, mode, mel_mean, pca_matrix, pca_mean,
+        )
 
         # Build FAISS index
         dim = vecs.shape[1]
@@ -594,13 +593,10 @@ class AudioDatabase:
         if idx is None:
             raise ValueError(f"Index '{key}' not loaded")
 
-        # Get query vector
-        query_vec = await self._get_query_vector(
-            query_file, query_time, model,
+        # Build query vector using same code path as index build
+        query_vec = await self._get_search_vector(
+            query_file, query_time, model, scale, mode,
         )
-
-        # Normalize query the same way the index was built
-        query_vec = self._normalize_query(query_vec, idx, model)
 
         return self._search_index(
             idx, query_vec, max_results, min_similarity,
@@ -627,11 +623,11 @@ class AudioDatabase:
         models = models or ['vggish', 'mel']
         weights = weights or [0.5] * len(models)
 
-        # Get query vectors for each model
+        # Get fully-normalized query vectors for each model
         query_vecs = {}
         for model in models:
-            query_vecs[model] = await self._get_query_vector(
-                query_file, query_time, model,
+            query_vecs[model] = await self._get_search_vector(
+                query_file, query_time, model, scale, mode,
             )
 
         return await asyncio.to_thread(
@@ -661,10 +657,8 @@ class AudioDatabase:
             if idx is None:
                 continue
 
-            query_vec = self._normalize_query(
-                query_vecs[model].copy(), idx, model,
-            )
-            query_vec = query_vec.reshape(1, -1)
+            # Vectors are already normalized by _get_search_vector
+            query_vec = query_vecs[model].reshape(1, -1)
 
             search_k = min(500, idx.n_vectors)
             scores, indices = idx.index.search(query_vec, search_k)
@@ -778,14 +772,14 @@ class AudioDatabase:
         models = models or ['vggish', 'mel']
         weights = weights or [0.5] * len(models)
 
-        # Get source vectors for each model
+        # Get fully-normalized source vectors for each model
         vecs_a, vecs_b = {}, {}
         for model in models:
-            vecs_a[model] = await self._get_query_vector(
-                source_a[0], source_a[1], model,
+            vecs_a[model] = await self._get_search_vector(
+                source_a[0], source_a[1], model, scale, mode,
             )
-            vecs_b[model] = await self._get_query_vector(
-                source_b[0], source_b[1], model,
+            vecs_b[model] = await self._get_search_vector(
+                source_b[0], source_b[1], model, scale, mode,
             )
 
         return await asyncio.to_thread(
@@ -808,19 +802,9 @@ class AudioDatabase:
         exclude_files: set,
     ) -> List[Dict[str, Any]]:
         """Sync implementation of interpolation."""
-        # Normalize source vectors
-        norm_a, norm_b = {}, {}
-        for model in models:
-            key = _index_key(model, scale, mode)
-            idx = self.indexes.get(key)
-            if idx is None:
-                continue
-            norm_a[model] = self._normalize_query(
-                vecs_a[model].copy(), idx, model,
-            )
-            norm_b[model] = self._normalize_query(
-                vecs_b[model].copy(), idx, model,
-            )
+        # Vectors are already normalized by _get_search_vector
+        norm_a = {m: v for m, v in vecs_a.items()}
+        norm_b = {m: v for m, v in vecs_b.items()}
 
         # Calibrate margins at t=0.25, 0.5, 0.75 per model
         margins = {}
@@ -834,8 +818,13 @@ class AudioDatabase:
                 pool_k, exclude_files,
             )
 
-        # Error accumulators per model
-        errors = {m: np.zeros(128, dtype=np.float32) for m in models}
+        # Error accumulators per model (dimension matches the index)
+        errors = {}
+        for model in models:
+            key = _index_key(model, scale, mode)
+            idx = self.indexes.get(key)
+            dim = idx.dim if idx else 128
+            errors[model] = np.zeros(dim, dtype=np.float32)
 
         rng = np.random.default_rng(42)
         path = []
@@ -990,10 +979,13 @@ class AudioDatabase:
     # HELPERS
     # ================================================================
 
-    async def _get_query_vector(
-        self, file_path: str, time_s: float, model: str,
-    ) -> np.ndarray:
-        """Get a raw base vector for a file+time from sidecar (or analyze)."""
+    async def _get_base_vectors(
+        self, file_path: str, model: str,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Get all raw base vectors for a file from sidecar (or analyze).
+
+        Returns (vectors, starts, ends) — all as numpy arrays.
+        """
         sc = find_sidecar(Path(file_path))
         if sc is None:
             await self.analyze_file(file_path, models=[model])
@@ -1013,40 +1005,63 @@ class AudioDatabase:
             raise ValueError(f"No {model} analysis for {file_path}")
 
         model_data = analyses[model]
-        vectors = model_data['vectors']
-        starts = model_data['starts']
-        ends = model_data['ends']
+        vecs = np.asarray(model_data['vectors'], dtype=np.float32)
+        starts = np.asarray(model_data['starts'], dtype=np.float32)
+        ends = np.asarray(model_data['ends'], dtype=np.float32)
+        return vecs, starts, ends
 
-        # Find closest window to requested time
-        best_idx = 0
+    async def _get_search_vector(
+        self, file_path: str, time_s: float,
+        model: str, scale: str, mode: str,
+    ) -> np.ndarray:
+        """Build a search vector using the same code path as index build.
+
+        1. Get all base vectors from sidecar
+        2. Find the window of base vectors around query_time (matching scale)
+        3. Apply mode (average or concat2)
+        4. Apply normalization (mel mean, PCA, L2)
+        """
+        key = _index_key(model, scale, mode)
+        idx = self.indexes.get(key)
+        if idx is None:
+            raise ValueError(f"Index '{key}' not loaded")
+
+        base_vecs, starts, ends = await self._get_base_vectors(file_path, model)
+
+        # Build the scale/mode vector using the same function as build
+        scale_s = TIME_SCALE_SECONDS[scale]
+        # Make fake single-file arrays for _build_scale_vectors
+        file_idx = np.zeros(len(base_vecs), dtype=np.int32)
+        sv, _, sv_starts, sv_ends = _build_scale_vectors(
+            base_vecs, file_idx, starts, ends, scale_s, mode, hop_s=BASE_HOP,
+        )
+
+        if len(sv) == 0:
+            raise ValueError(f"No vectors for {file_path} at scale {scale}")
+
+        # Find the scale vector closest to query_time
+        best_i = 0
         best_dist = float('inf')
-        for i, (s, e) in enumerate(zip(starts, ends)):
+        for i in range(len(sv)):
+            s, e = float(sv_starts[i]), float(sv_ends[i])
             if s <= time_s < e:
-                return np.asarray(vectors[i], dtype=np.float32)
+                best_i = i
+                break
             center = (s + e) / 2
             dist = abs(center - time_s)
             if dist < best_dist:
                 best_dist = dist
-                best_idx = i
+                best_i = i
 
-        return np.asarray(vectors[best_idx], dtype=np.float32)
+        vec = sv[best_i].copy()
 
-    def _normalize_query(
-        self, vec: np.ndarray, idx: IndexData, model: str,
-    ) -> np.ndarray:
-        """Apply the same normalization as was used at build time."""
-        # Mean-center mel queries
-        if model == 'mel' and idx.mel_mean is not None:
-            vec = vec - idx.mel_mean
-
-        # PCA projection for concat2 — not applicable to single base vectors
-        # concat2 query construction happens at a higher level
-
-        # L2 normalize
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
-        return vec.astype(np.float32)
+        # Apply the same normalization chain as build (shared function)
+        return _normalize_for_search(
+            vec, model, mode,
+            mel_mean=idx.mel_mean,
+            pca_matrix=idx.pca_matrix,
+            pca_mean=idx.pca_mean,
+        )
 
     def _search_index(
         self, idx: IndexData, query_vec: np.ndarray,
@@ -1148,10 +1163,15 @@ def _build_scale_vectors(
                 vec = base_vecs[indices].mean(axis=0)
                 out_vecs.append(vec)
             elif mode == 'concat2':
-                half = max(1, len(indices) // 2)
-                first_half = base_vecs[indices[:half]].mean(axis=0)
-                second_half = base_vecs[indices[half:]].mean(axis=0)
-                out_vecs.append(np.concatenate([first_half, second_half]))
+                if len(indices) < 2:
+                    # Single vector: duplicate for both halves
+                    vec = base_vecs[indices[0]]
+                    out_vecs.append(np.concatenate([vec, vec]))
+                else:
+                    half = len(indices) // 2
+                    first_half = base_vecs[indices[:half]].mean(axis=0)
+                    second_half = base_vecs[indices[half:]].mean(axis=0)
+                    out_vecs.append(np.concatenate([first_half, second_half]))
             out_fi.append(fi)
             out_starts.append(starts[indices[0]])
             out_ends.append(ends[indices[-1]])
@@ -1189,6 +1209,42 @@ def _build_scale_vectors(
         np.array(out_starts, dtype=np.float32),
         np.array(out_ends, dtype=np.float32),
     )
+
+
+def _normalize_for_search(
+    vecs: np.ndarray,
+    model: str,
+    mode: str,
+    mel_mean: Optional[np.ndarray] = None,
+    pca_matrix: Optional[np.ndarray] = None,
+    pca_mean: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Apply the normalization chain: mel mean-center → PCA project → L2 norm.
+
+    Works for both single vectors (1d) and batches (2d).
+    This is the SINGLE source of truth for the transform applied at build
+    time and at query time — both must call this function.
+    """
+    is_single = vecs.ndim == 1
+    if is_single:
+        vecs = vecs[np.newaxis, :]
+
+    # 1. Mel mean-centering
+    if model == 'mel' and mel_mean is not None:
+        vecs = vecs - mel_mean
+
+    # 2. PCA projection (transform only — fitting is done separately at build)
+    if mode == 'concat2' and pca_matrix is not None:
+        if pca_mean is not None:
+            vecs = vecs - pca_mean
+        vecs = vecs @ pca_matrix.T
+
+    # 3. L2 normalize
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    vecs = (vecs / norms).astype(np.float32)
+
+    return vecs[0] if is_single else vecs
 
 
 def _apply_pca(
