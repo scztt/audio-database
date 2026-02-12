@@ -2,11 +2,10 @@
 
 import os
 import plistlib
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 PLIST_DIR = Path.home() / 'Library' / 'LaunchAgents'
 LOG_DIR = Path.home() / 'Library' / 'Logs'
@@ -49,9 +48,7 @@ def create_plist(
     name: str,
     port: int = 57140,
     reply_port: int = 57120,
-    paths: Optional[List[str]] = None,
-    index_dir: str = 'data',
-    config: str = 'config.toml',
+    sounds_root: str = '.',
 ) -> Path:
     """Generate a LaunchAgent plist for an audiodb server instance."""
     python = _find_python()
@@ -62,12 +59,8 @@ def create_plist(
         python, '-m', 'audiodb', 'run-server',
         '--port', str(port),
         '--reply-port', str(reply_port),
-        '--index-dir', index_dir,
-        '--config', config,
+        '--root', sounds_root,
     ]
-    if paths:
-        for p in paths:
-            args.extend(['--path', p])
 
     plist = {
         'Label': label(name),
@@ -92,14 +85,12 @@ def start(
     name: str,
     port: int = 57140,
     reply_port: int = 57120,
-    paths: Optional[List[str]] = None,
-    index_dir: str = 'data',
-    config: str = 'config.toml',
+    sounds_root: str = '.',
 ) -> Dict[str, Any]:
     """Create plist and load the LaunchAgent."""
     dest = create_plist(
         name, port=port, reply_port=reply_port,
-        paths=paths, index_dir=index_dir, config=config,
+        sounds_root=sounds_root,
     )
 
     # Unload first if already loaded (ignore errors)

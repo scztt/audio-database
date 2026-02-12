@@ -6,7 +6,6 @@ No business logic lives here.
 
 import asyncio
 import logging
-import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -17,7 +16,7 @@ from .database import AudioDatabase
 
 app = typer.Typer(
     name="audio-db",
-    help="Audio similarity search with FAISS + VGGish.",
+    help="Multi-model audio similarity search with FAISS.",
     add_completion=False,
 )
 server_app = typer.Typer(
@@ -32,11 +31,8 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _make_db(
-    index_dir: str = 'data',
-    config: str = 'config.toml',
-) -> AudioDatabase:
-    return AudioDatabase(index_dir, config_path=config)
+def _make_db(sounds_root: str = '.') -> AudioDatabase:
+    return AudioDatabase(sounds_root)
 
 
 def _progress_bar(desc="Processing"):
@@ -58,19 +54,22 @@ def _progress_bar(desc="Processing"):
 @app.command()
 def analyze(
     folder: str = typer.Argument(..., help="Folder of audio files"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    models: Optional[List[str]] = typer.Option(
+        None, "--model", "-m", help="Models to run (default: all)"),
 ):
     """Analyze audio files and write sidecar features."""
     async def _run_analyze():
-        db = _make_db(index_dir, config)
+        db = _make_db(folder)
         bar, on_progress = _progress_bar("Analyzing")
-        result = await db.analyze(folder, on_progress=on_progress)
+        result = await db.analyze(
+            folder, models=models or None, on_progress=on_progress,
+        )
         bar.close()
         typer.echo(
             f"Done: {result['analyzed']} analyzed, "
             f"{result['skipped']} skipped, "
-            f"{result['total']} total"
+            f"{result['total']} total "
+            f"(models: {', '.join(result['models'])})"
         )
 
     _run(_run_analyze())
@@ -79,44 +78,32 @@ def analyze(
 @app.command("build-index")
 def build_index(
     folder: str = typer.Argument(..., help="Root folder with sidecars"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    models: Optional[List[str]] = typer.Option(
+        None, "--model", "-m", help="Models to build (default: all)"),
+    scales: Optional[List[str]] = typer.Option(
+        None, "--scale", "-s", help="Time scales (default: 1s,2s,6s)"),
+    modes: Optional[List[str]] = typer.Option(
+        None, "--mode", help="Temporal modes (default: average,concat2)"),
 ):
-    """Build FAISS index from analyzed sidecar files."""
+    """Build FAISS indexes from analyzed sidecar files."""
     async def _run_build():
-        db = _make_db(index_dir, config)
-        bar, on_progress = _progress_bar("Building index")
-        stats = await db.build(folder, on_progress=on_progress)
+        db = _make_db(folder)
+        bar, on_progress = _progress_bar("Building indexes")
+        stats = await db.build(
+            folder,
+            models=models or None,
+            scales=scales or None,
+            modes=modes or None,
+            on_progress=on_progress,
+        )
         bar.close()
         typer.echo(
-            f"Done: {stats['n_vectors']} vectors, "
-            f"{stats['n_files']} files, "
-            f"{stats.get('index_mb', 0):.1f} MB, "
+            f"Done: {stats['built']} indexes, "
+            f"{stats['total_vectors']} total vectors, "
             f"{stats.get('build_time', 0):.1f}s"
         )
 
     _run(_run_build())
-
-
-@app.command()
-def add(
-    pattern: str = typer.Argument(..., help="File path or glob"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
-):
-    """Analyze + add files to the live index."""
-    async def _run_add():
-        db = _make_db(index_dir, config)
-        await db.load()
-        bar, on_progress = _progress_bar("Adding")
-        result = await db.add(pattern, on_progress=on_progress)
-        bar.close()
-        typer.echo(
-            f"Done: +{result.get('n_added', 0)} vectors, "
-            f"total={result.get('n_total', 0)}"
-        )
-
-    _run(_run_add())
 
 
 @app.command("find-similar")
@@ -124,77 +111,128 @@ def find_similar(
     path: str = typer.Argument(..., help="Audio file to query"),
     time: float = typer.Option(0.0, "--start", "-t", help="Time in seconds"),
     top_k: int = typer.Option(10, "-k", help="Number of results"),
-    all_windows: bool = typer.Option(False, "--all-windows", help="Show all windows, not just best per file"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    model: str = typer.Option("vggish", "--model", "-m", help="Model"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    min_sim: Optional[float] = typer.Option(
+        None, "--min-similarity", help="Minimum cosine similarity"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
 ):
-    """Find similar sounds to a moment in a file."""
+    """Find similar sounds to a moment in a file (single model)."""
     async def _run_search():
-        db = _make_db(index_dir, config)
-        await db.load()
-        results = await db.search_by_file(
-            path, time, top_k, unique_files=not all_windows,
+        db = _make_db(sounds_root)
+        await db.load(models=[model], scales=[scale], modes=[mode])
+        results = await db.search(
+            path, time, model=model, scale=scale, mode=mode,
+            max_results=top_k, min_similarity=min_sim,
         )
-        for r in results:
-            typer.echo(
-                f"  {r['rank']:2d}  "
-                f"score={r['score']:.4f}  "
-                f"{r['file']}  "
-                f"@{r['start']:.1f}-{r['end']:.1f}s"
-            )
+        _print_results(results)
+
+    _run(_run_search())
+
+
+@app.command("search-fused")
+def search_fused(
+    path: str = typer.Argument(..., help="Audio file to query"),
+    time: float = typer.Option(0.0, "--start", "-t", help="Time in seconds"),
+    top_k: int = typer.Option(10, "-k", help="Number of results"),
+    weight: float = typer.Option(0.5, "--weight", "-w",
+                                 help="VGGish weight (0-1, mel gets 1-w)"),
+    pool_k: int = typer.Option(75, "--pool-k", help="Adaptive pool size"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
+):
+    """Fused search across VGGish + Mel models."""
+    async def _run_search():
+        db = _make_db(sounds_root)
+        await db.load(scales=[scale], modes=[mode])
+        results = await db.search_fused(
+            path, time,
+            models=['vggish', 'mel'],
+            weights=[weight, 1.0 - weight],
+            scale=scale, mode=mode,
+            pool_k=pool_k, max_results=top_k,
+        )
+        _print_results(results)
 
     _run(_run_search())
 
 
 @app.command()
+def interpolate(
+    file_a: str = typer.Argument(..., help="Source A audio file"),
+    time_a: float = typer.Argument(..., help="Source A time (seconds)"),
+    file_b: str = typer.Argument(..., help="Source B audio file"),
+    time_b: float = typer.Argument(..., help="Source B time (seconds)"),
+    steps: int = typer.Option(20, "--steps", "-n", help="Number of steps"),
+    weight: float = typer.Option(0.5, "--weight", "-w",
+                                 help="VGGish weight (0-1)"),
+    pool_k: int = typer.Option(75, "--pool-k", help="Adaptive pool size"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
+):
+    """Interpolate between two sounds via score fusion."""
+    async def _run_interp():
+        db = _make_db(sounds_root)
+        await db.load(scales=[scale], modes=[mode])
+        path = await db.interpolate(
+            source_a=(file_a, time_a),
+            source_b=(file_b, time_b),
+            n_steps=steps,
+            models=['vggish', 'mel'],
+            weights=[weight, 1.0 - weight],
+            pool_k=pool_k, scale=scale, mode=mode,
+        )
+        for r in path:
+            typer.echo(
+                f"  step={r['step']:2d}  "
+                f"t={r['t']:.2f}  "
+                f"score={r['score']:.4f}  "
+                f"{r['file']}  "
+                f"@{r['start']:.1f}-{r['end']:.1f}s"
+            )
+
+    _run(_run_interp())
+
+
+@app.command()
 def benchmark(
-    index_dir: str = typer.Option("data", help="Index directory"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
     n_queries: int = typer.Option(100, help="Number of queries"),
     top_k: int = typer.Option(5, help="Results per query"),
 ):
-    """Benchmark search performance."""
+    """Benchmark search performance across all loaded indexes."""
     import time as time_mod
     import numpy as np
 
     async def _run_bench():
-        db = _make_db(index_dir)
+        db = _make_db(sounds_root)
         await db.load()
-        if db.n_vectors == 0:
-            typer.echo("Empty index — nothing to benchmark.")
+        if not db.indexes:
+            typer.echo("No indexes loaded — nothing to benchmark.")
             raise typer.Exit(1)
 
-        typer.echo(
-            f"Index: {db.n_vectors} vectors, "
-            f"{db.n_files} files"
-        )
+        for key, idx in db.indexes.items():
+            typer.echo(f"\n{key}: {idx.n_vectors} vectors, {idx.dim}d")
 
-        # Self-retrieval accuracy
-        n_test = min(n_queries, db.n_vectors)
-        ids = np.random.choice(db.n_vectors, n_test, replace=False)
-        hits = 0
-        for idx in ids:
-            vec = db.get_vector(int(idx))
-            results = await db.search(vec, top_k)
-            if results and results[0]['index_id'] == int(idx):
-                hits += 1
-        typer.echo(
-            f"Self-retrieval: {hits}/{n_test} "
-            f"({100 * hits / n_test:.1f}%)"
-        )
+            n_test = min(n_queries, idx.n_vectors)
+            ids = np.random.choice(idx.n_vectors, n_test, replace=False)
 
-        # Latency
-        latencies = []
-        for idx in ids:
-            vec = db.get_vector(int(idx))
-            t0 = time_mod.perf_counter()
-            await db.search(vec, top_k)
-            latencies.append(time_mod.perf_counter() - t0)
-        lat = np.array(latencies) * 1000
-        typer.echo(
-            f"Latency: p50={np.median(lat):.2f}ms "
-            f"p95={np.percentile(lat, 95):.2f}ms "
-            f"mean={lat.mean():.2f}ms"
-        )
+            latencies = []
+            for vid in ids:
+                vec = idx.index.reconstruct(int(vid))
+                t0 = time_mod.perf_counter()
+                idx.index.search(vec.reshape(1, -1), top_k)
+                latencies.append(time_mod.perf_counter() - t0)
+
+            lat = np.array(latencies) * 1000
+            typer.echo(
+                f"  Latency: p50={np.median(lat):.2f}ms "
+                f"p95={np.percentile(lat, 95):.2f}ms "
+                f"mean={lat.mean():.2f}ms"
+            )
 
     _run(_run_bench())
 
@@ -202,43 +240,32 @@ def benchmark(
 @app.command("random-query")
 def random_query(
     top_k: int = typer.Option(8, "-k", help="Number of results"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    model: str = typer.Option("vggish", "--model", "-m", help="Model"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
 ):
-    """Pick a random file + time from the index and find similar sounds."""
-    import numpy as np
-
+    """Pick a random entry and find similar sounds."""
     async def _run_random():
-        db = _make_db(index_dir, config)
-        await db.load()
-        if db.n_vectors == 0:
+        db = _make_db(sounds_root)
+        await db.load(models=[model], scales=[scale], modes=[mode])
+        entries = await db.random(1, model=model, scale=scale, mode=mode)
+        if not entries:
             typer.echo("Empty index.")
             raise typer.Exit(1)
 
-        # Pick a random vector from the index
-        idx = int(np.random.randint(0, db.n_vectors))
-        fpath = db.files[db.file_idx[idx]]
-        start = float(db.start[idx])
-        end = float(db.end[idx])
-
-        basename = Path(fpath).name
-        typer.echo(f"Random pick: {basename} @{start:.1f}-{end:.1f}s")
-        typer.echo(f"  full path: {fpath}")
+        entry = entries[0]
+        basename = Path(entry['file']).name
+        typer.echo(f"Random pick: {basename} @{entry['start']:.1f}-{entry['end']:.1f}s")
+        typer.echo(f"  full path: {entry['file']}")
         typer.echo()
 
-        results = await db.search_by_index(idx, top_k)
-        # Skip self (rank 0 is usually the query itself)
-        shown = 0
-        for r in results:
-            if r['index_id'] == idx:
-                continue
-            typer.echo(
-                f"  {shown:2d}  "
-                f"score={r['score']:.4f}  "
-                f"{r['file']}  "
-                f"@{r['start']:.1f}-{r['end']:.1f}s"
-            )
-            shown += 1
+        results = await db.search(
+            entry['file'], entry['start'],
+            model=model, scale=scale, mode=mode,
+            max_results=top_k,
+        )
+        _print_results(results)
 
     _run(_run_random())
 
@@ -247,8 +274,7 @@ def random_query(
 def run_server(
     port: int = typer.Option(57140, help="OSC listen port"),
     reply_port: int = typer.Option(57120, help="OSC reply port"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
 ):
     """Run the OSC server in the foreground."""
     logging.basicConfig(
@@ -259,7 +285,7 @@ def run_server(
 
     _run(_run_osc(
         port=port, reply_port=reply_port,
-        index_dir=index_dir, config_path=config,
+        sounds_root=sounds_root,
     ))
 
 
@@ -271,14 +297,13 @@ def server_start(
     name: str = typer.Option("audiodb", help="Instance name"),
     port: int = typer.Option(57140, help="OSC listen port"),
     reply_port: int = typer.Option(57120, help="OSC reply port"),
-    index_dir: str = typer.Option("data", help="Index directory"),
-    config: str = typer.Option("config.toml", help="Config file"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
 ):
     """Start a background server instance (LaunchAgent)."""
     from . import daemon
     result = daemon.start(
         name, port=port, reply_port=reply_port,
-        index_dir=index_dir, config=config,
+        sounds_root=sounds_root,
     )
     if result['status'] == 'error':
         typer.echo(f"Error: {result['message']}", err=True)
@@ -356,4 +381,17 @@ def server_list():
             f"  {info['name']:20s} "
             f"{status:8s} "
             f"port={port}  pid={pid}"
+        )
+
+
+# --- Helpers ---
+
+def _print_results(results):
+    """Pretty-print search results."""
+    for i, r in enumerate(results):
+        typer.echo(
+            f"  {i:2d}  "
+            f"score={r['score']:.4f}  "
+            f"{r['file']}  "
+            f"@{r['start']:.1f}-{r['end']:.1f}s"
         )

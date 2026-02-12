@@ -234,11 +234,10 @@ def create_dispatcher(handler: OSCHandler) -> Dispatcher:
 async def run_server(
     port: int = 57140,
     reply_port: int = 57120,
-    index_dir: str = 'data',
-    config_path: str = 'config.toml',
+    sounds_root: str = '.',
 ):
     """Start the OSC server and run forever."""
-    db = AudioDatabase(index_dir, config_path=config_path)
+    db = AudioDatabase(sounds_root)
     await db.load()
 
     handler = OSCHandler(db, reply_port=reply_port)
@@ -254,10 +253,9 @@ async def run_server(
         "OSC server listening on port %d (replies to %d)",
         port, reply_port,
     )
-    log.info(
-        "Index: %d vectors, %d files",
-        db.n_vectors, db.n_files,
-    )
+    n_idx = len(db.indexes)
+    total_vecs = sum(idx.n_vectors for idx in db.indexes.values())
+    log.info("Loaded %d indexes, %d total vectors", n_idx, total_vecs)
 
     try:
         await asyncio.Future()  # run forever
