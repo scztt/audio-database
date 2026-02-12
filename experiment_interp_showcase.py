@@ -21,8 +21,8 @@ from audiodb.database import AudioDatabase
 SOUNDS_ROOT = "/Volumes/chrys-rescue/_final/_sounds/"
 OUTPUT_DIR = Path("report_interp_showcase")
 SAMPLE_RATE = 44100  # output sample rate
-N_STEPS = 160
-SCALE = "2s"
+N_STEPS = 60
+SCALE = "1s"
 MODE = "average"
 
 _grain_rng = np.random.default_rng(42)
@@ -39,63 +39,63 @@ def GRAIN_PARAMS(t: float) -> tuple[float, float]:
     grain_hop_s = _grain_rng.uniform(0.0, 1.0)
     grain_hop_s = pow(grain_hop_s, 4.0) * 4 + 0.2
     # return grain_hop_s * _grain_rng.uniform(grain_hop_s + 0.2, grain_hop_s * 3), grain_hop_s
-    return 4, 2
+    return 2, 1/2
 
 POOL_K = 90  # adaptive pool size — higher = more diverse/lower-similarity picks (default was 75)
 NO_REPEATS = True  # exclude previously picked segments from the pool
 
-# 10 diverse interpolation pairs — pick from different genres/folders
+# 10 diverse interpolation pairs — fresh selection
 PAIRS = [
     # (file_a, time_a, file_b, time_b, description)
     (
-        "11-The Bewlay Brothers.mp3", 90.0,
-        "ambient propane/AIR HOSE.WAV", 10.0,
-        "Bowie Bewlay Brothers -> propane air hose"
+        "fx/Douglas Quin - Antarctica (1998) flac/01 - Emperor Penguins.flac", 30.0,
+        "drumbreaks/BIGBEAT.WAV", 4.0,
+        "Emperor Penguins colony -> breakbeat"
     ),
     (
-        "bowls/balls.flac", 30.0,
-        "noise/autechre.flac", 2.0,
-        "Singing bowls -> Autechre noise"
-    ),
-    (
-        "purple_haze.wav", 15.0,
-        "angelvox/O ihr Zartlichen-slow.wav", 400.0,
-        "Purple Haze -> sacred choir"
-    ),
-    (
-        "train/SPTL016.WAV", 200.0,
-        "melodica/1.wav", 1.5,
-        "Train field recording -> melodica"
-    ),
-    (
-        "vanhalen/BassSolo.flac", 60.0,
-        "zoom-recordings/adalyn-scary-vox-ms.flac", 8.0,
-        "Van Halen bass solo -> scary child voice"
-    ),
-    (
-        "ambient radio/An_Open_Letter_To_My_Teenage_Son_-_Long_Hair_&_Beards.wav", 15.0,
-        "bowls/battery.flac", 70.0,
-        "Cold war speech -> battery percussion"
-    ),
-    (
-        "Herz an Herz.wav", 60.0,
+        "fx/British Library - Sounds of the Deep (2007) flac/02 - Walrus.flac", 30.0,
         "ambient propane/DRILL.WAV", 4.0,
-        "Herz an Herz synth pop -> industrial drill"
+        "Walrus grunts -> industrial drill"
     ),
     (
-        "07-Harambe.mp3", 50.0,
-        "cello/C-str-3-mono.wav", 4.0,
-        "Harambe hip-hop -> solo cello"
+        "Vince Guaraldi Trio - Christmas Time Is Here (Instrumental).wav", 30.0,
+        "rawNoise/1-good.wav", 5.0,
+        "Guaraldi jazz piano -> raw noise"
     ),
     (
-        "Pale Star.wav", 120.0,
-        "slurp/337785__philllchabbb__squeezing-lemon.wav", 10.0,
-        "Pale Star ambient -> lemon squeeze"
+        "fx/Douglas Quin - Antarctica (1998) flac/05 - Canada Glacier.flac", 20.0,
+        "poems/Landry-Dickie_Fifteen-Saxophones_01-Fifteen-Saxophones.flac", 45.0,
+        "Glacier ice -> 15 saxophones"
     ),
     (
-        "skrillex-rumble.flac", 40.0,
-        "angelvox/212037__vonfleisch__church-bells-borgweg-hamburg-germany-25th-december-christmas.wav", 60.0,
-        "Skrillex rumble -> Christmas church bells"
+        "fx/CreatureVocals/Vocal Creature 01.wav", 2.0,
+        "kalimba/1=kalimba_f516-v1.wav", 0.5,
+        "Creature vocal -> kalimba"
+    ),
+    (
+        "_drum_studies/00-Chroma 3 (Dark Dub).flac", 30.0,
+        "fx/Douglas Quin - Madagascar (2002) flac/01 Ranomafana (Birds).flac", 15.0,
+        "Dark dub -> Madagascar field recording"
+    ),
+    (
+        "28808_ERH_wedding_cars.wav", 20.0,
+        "salamander/A3v15.wav", 0.5,
+        "Wedding car horns -> salamander piano"
+    ),
+    (
+        "fx/Squelches/FX Squelch 1.wav", 1.0,
+        "freesound/Fireworks Crackle.wav", 10.0,
+        "Squelches -> fireworks crackle"
+    ),
+    (
+        "candelabra-hit/Marker 01.flac", 1.0,
+        "zoom-recordings/adalyn-scary-vox-ms.flac", 8.0,
+        "Candelabra hit -> scary child voice"
+    ),
+    (
+        "lamp-scrape/Marker 01.flac", 2.0,
+        "zoom-recordings/sink-contact.flac", 3.0,
+        "Lamp scrape -> sink contact mic"
     ),
 ]
 
@@ -221,7 +221,7 @@ def _build_cep_mask(n_ceps, half, boundary_f, taper=4):
 
 def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
                  direction='down', curve_power=1.0, curve_type='ease_in',
-                 taper=4, phase_mode='linear'):
+                 taper=4, phase_mode='linear', merge='blend'):
     """Energy-conserving cepstral wipe with direction, curve, taper, and phase control.
 
     direction: 'down' sweeps high→low quefrency (B's fine structure first),
@@ -229,6 +229,7 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
     curve_type: 'ease_out' = 1-(1-t)^p (correct for down), 'ease_in' = t^p.
     taper: bins of smooth crossover at boundary.
     phase_mode: 'matched' (default best), 'steered', 'natural', 'linear', etc.
+    merge: 'blend' (sum) or 'max' (element-wise max of weighted cepstra).
     """
     n = min(len(a_audio), len(b_audio))
     a_audio = a_audio[:n].astype(np.float32)
@@ -284,7 +285,12 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
         if direction == 'up':
             mask = 1.0 - mask
 
-        merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
+        if merge == 'max':
+            a_term = mask * a_ceps
+            b_term = (1.0 - mask) * b_ceps
+            merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
+        else:
+            merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
         merged_logmag = np.clip(np.fft.fft(merged_ceps).real[:n_freq], -20, 20)
         merged_mag = np.exp(merged_logmag)
 
@@ -335,11 +341,29 @@ def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
                         direction='up', curve_type='ease_in', curve_power=_CURVE,
                         taper=taper, phase_mode=phase_mode)
 
+def cepwipe_down_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe DOWN with MAX merge — features persist, never cancel."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode, merge='max')
+
+def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe UP with MAX merge — features persist, never cancel."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='up', curve_type='ease_in', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode, merge='max')
+
 def cepwipe_down_ola(segments, overlaps_s, sr=SAMPLE_RATE):
     return _spectral_ola(segments, overlaps_s, cepwipe_down, sr)
 
 def cepwipe_up_ola(segments, overlaps_s, sr=SAMPLE_RATE):
     return _spectral_ola(segments, overlaps_s, cepwipe_up, sr)
+
+def cepwipe_down_max_ola(segments, overlaps_s, sr=SAMPLE_RATE):
+    return _spectral_ola(segments, overlaps_s, cepwipe_down_max, sr)
+
+def cepwipe_up_max_ola(segments, overlaps_s, sr=SAMPLE_RATE):
+    return _spectral_ola(segments, overlaps_s, cepwipe_up_max, sr)
 
 
 def _spectral_ola(segments, overlaps_s, blend_fn, sr=SAMPLE_RATE):
@@ -385,6 +409,8 @@ BLEND_MODES = {
     'hann': granular_ola,
     'cepwipe_down': cepwipe_down_ola,
     'cepwipe_up': cepwipe_up_ola,
+    'cepwipe_down_max': cepwipe_down_max_ola,
+    'cepwipe_up_max': cepwipe_up_max_ola,
 }
 
 

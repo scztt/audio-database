@@ -378,7 +378,7 @@ def _build_cep_mask(n_ceps, half, boundary_f, taper=4):
 
 def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
                  direction='down', curve_power=1.0, curve_type='ease_in',
-                 taper=4, phase_mode='linear'):
+                 taper=4, phase_mode='linear', merge='blend'):
     """Core cepstral wipe with direction, curve, taper, and phase control.
 
     direction:
@@ -409,6 +409,11 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
       'perfreq'  — per-frequency: weight A/B phase by log-mag distance.
       'adaptive' — per-frame scalar: phase tracks mean of cepstral mask.
       'linear'   — phase = (1-t)*A + t*B on unwrapped phase.
+
+    merge:
+      'blend' — (default) linear sum: mask*A + (1-mask)*B.
+      'max'   — element-wise max: max(mask*A, (1-mask)*B). Features persist
+                rather than cancel — "lighten" in image terms.
 
     With energy conservation to prevent clipping.
     """
@@ -474,7 +479,14 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
             # Invert: A keeps HIGH quefrency (fine structure), B provides LOW
             mask = 1.0 - mask
 
-        merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
+        if merge == 'max':
+            # Pick whichever weighted term has larger magnitude (preserves sign).
+            # Plain np.maximum half-wave-rectifies signed cepstral coefficients.
+            a_term = mask * a_ceps
+            b_term = (1.0 - mask) * b_ceps
+            merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
+        else:
+            merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
         merged_logmag = np.clip(np.fft.fft(merged_ceps).real[:n_freq], -20, 20)
         merged_mag = np.exp(merged_logmag)
 
@@ -553,6 +565,18 @@ def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
     return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
                         direction='up', curve_type='ease_in', curve_power=_CURVE,
                         taper=taper, phase_mode=phase_mode)
+
+def cepwipe_down_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe DOWN with MAX merge — features persist, never cancel."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode, merge='max')
+
+def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+    """Cepstral wipe UP with MAX merge — features persist, never cancel."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='up', curve_type='ease_in', curve_power=_CURVE,
+                        taper=taper, phase_mode=phase_mode, merge='max')
 
 
 # ---------- Per-bin energy-capped cepstral wipe ----------
@@ -748,8 +772,10 @@ def _hann_crossfade(a, b, sr):
 
 METHODS = {
     'hann': _hann_crossfade,
-    'cepwipe_down': lambda a, b, sr: cepwipe_down(a, b, sr),
-    'cepwipe_up':   lambda a, b, sr: cepwipe_up(a, b, sr),
+    'cepwipe_down':     lambda a, b, sr: cepwipe_down(a, b, sr),
+    'cepwipe_up':       lambda a, b, sr: cepwipe_up(a, b, sr),
+    'cepwipe_down_max': lambda a, b, sr: cepwipe_down_max(a, b, sr),
+    'cepwipe_up_max':   lambda a, b, sr: cepwipe_up_max(a, b, sr),
 }
 
 
