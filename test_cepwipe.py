@@ -410,10 +410,17 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
       'adaptive' — per-frame scalar: phase tracks mean of cepstral mask.
       'linear'   — phase = (1-t)*A + t*B on unwrapped phase.
 
-    merge:
-      'blend' — (default) linear sum: mask*A + (1-mask)*B.
-      'max'   — element-wise max: max(mask*A, (1-mask)*B). Features persist
-                rather than cancel — "lighten" in image terms.
+    merge (all non-blend modes use uniform (1-t)/t crossfade, not wipe mask):
+      'blend'   — (default) linear sum with wipe mask: mask*A + (1-mask)*B.
+      'max'     — pick larger |value|. Features persist, never cancel.
+      'softmax' — smooth max: weight by |value|^k, dominant features win
+                  gradually. k=4 (hardness) is between blend and max.
+      'rms'     — sign(sum) * sqrt(a²+b²). Both always contribute, additive.
+                  Brighter mid-transitions, energy conservation rescales.
+      'min'     — pick smaller |value|. Only shared features survive — thin,
+                  subtractive, spectral intersection.
+      'multiply'— sign(sum) * sqrt(|a*b|). Geometric mean — both must be
+                  present. Spectral gate effect, sparse/hollow.
 
     With energy conservation to prevent clipping.
     """
@@ -479,14 +486,52 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
             # Invert: A keeps HIGH quefrency (fine structure), B provides LOW
             mask = 1.0 - mask
 
-        if merge == 'max':
-            # Pick whichever weighted term has larger magnitude (preserves sign).
-            # Plain np.maximum half-wave-rectifies signed cepstral coefficients.
-            a_term = mask * a_ceps
-            b_term = (1.0 - mask) * b_ceps
-            merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
-        else:
+        if merge == 'blend':
             merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
+        else:
+            # All non-blend modes: uniform (1-t)/t crossfade, no wipe
+            a_term = (1.0 - t) * a_ceps
+            b_term = t * b_ceps
+            if merge == 'max':
+                merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
+            elif merge == 'softmax':
+                k = 4.0
+                abs_a = np.abs(a_term) ** k + eps
+                abs_b = np.abs(b_term) ** k + eps
+                w = abs_a / (abs_a + abs_b)
+                merged_ceps = w * a_term + (1.0 - w) * b_term
+            elif merge == 'rms':
+                s = np.sign(a_term + b_term + eps)
+                merged_ceps = s * np.sqrt(a_term ** 2 + b_term ** 2)
+            elif merge == 'min':
+                # Spectral intersection: keep only shared features.
+                # Can't pre-weight by (1-t)/t — min would always pick the
+                # vanishing term near endpoints → near-zero cepstrum → noise.
+                # Instead: compute intersection of raw cepstra, then crossfade
+                # A → intersection → B as t goes 0 → 0.5 → 1.
+                intersection = np.where(np.abs(a_ceps) <= np.abs(b_ceps),
+                                        a_ceps, b_ceps)
+                if t <= 0.5:
+                    t2 = t * 2.0
+                    merged_ceps = (1.0 - t2) * a_ceps + t2 * intersection
+                else:
+                    t2 = (t - 0.5) * 2.0
+                    merged_ceps = (1.0 - t2) * intersection + t2 * b_ceps
+            elif merge == 'multiply':
+                # Geometric mean: both must be present for signal to pass.
+                # Same endpoint problem as min — sqrt(|(1-t)*t * a*b|) vanishes
+                # at both ends. Fix: compute geomean of raw cepstra, crossfade
+                # A → geomean → B.
+                s = np.sign(a_ceps + b_ceps + eps)
+                geomean = s * np.sqrt(np.abs(a_ceps * b_ceps))
+                if t <= 0.5:
+                    t2 = t * 2.0
+                    merged_ceps = (1.0 - t2) * a_ceps + t2 * geomean
+                else:
+                    t2 = (t - 0.5) * 2.0
+                    merged_ceps = (1.0 - t2) * geomean + t2 * b_ceps
+            else:
+                merged_ceps = a_term + b_term  # fallback
         merged_logmag = np.clip(np.fft.fft(merged_ceps).real[:n_freq], -20, 20)
         merged_mag = np.exp(merged_logmag)
 
@@ -577,6 +622,30 @@ def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
     return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
                         direction='up', curve_type='ease_in', curve_power=_CURVE,
                         taper=taper, phase_mode=phase_mode, merge='max')
+
+def cepblend_softmax(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+    """Cepstral blend with softmax — smooth dominant-feature selection."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=_TAPER, phase_mode=phase_mode, merge='softmax')
+
+def cepblend_rms(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+    """Cepstral blend with RMS — additive, both signals always contribute."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=_TAPER, phase_mode=phase_mode, merge='rms')
+
+def cepblend_min(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+    """Cepstral blend with MIN — spectral intersection, only shared features."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=_TAPER, phase_mode=phase_mode, merge='min')
+
+def cepblend_multiply(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+    """Cepstral blend with multiply — spectral gate, geometric mean."""
+    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
+                        direction='down', curve_type='ease_out', curve_power=_CURVE,
+                        taper=_TAPER, phase_mode=phase_mode, merge='multiply')
 
 
 # ---------- Per-bin energy-capped cepstral wipe ----------
@@ -771,11 +840,14 @@ def _hann_crossfade(a, b, sr):
     return a[:n] * (1 - t) + b[:n] * t
 
 METHODS = {
-    'hann': _hann_crossfade,
+    'hann':             _hann_crossfade,
     'cepwipe_down':     lambda a, b, sr: cepwipe_down(a, b, sr),
     'cepwipe_up':       lambda a, b, sr: cepwipe_up(a, b, sr),
-    'cepwipe_down_max': lambda a, b, sr: cepwipe_down_max(a, b, sr),
-    'cepwipe_up_max':   lambda a, b, sr: cepwipe_up_max(a, b, sr),
+    'cepblend_max':     lambda a, b, sr: cepwipe_down_max(a, b, sr),
+    'cepblend_softmax': lambda a, b, sr: cepblend_softmax(a, b, sr),
+    'cepblend_rms':     lambda a, b, sr: cepblend_rms(a, b, sr),
+    'cepblend_min':     lambda a, b, sr: cepblend_min(a, b, sr),
+    'cepblend_multiply': lambda a, b, sr: cepblend_multiply(a, b, sr),
 }
 
 

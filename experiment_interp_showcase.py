@@ -21,8 +21,8 @@ from audiodb.database import AudioDatabase
 SOUNDS_ROOT = "/Volumes/chrys-rescue/_final/_sounds/"
 OUTPUT_DIR = Path("report_interp_showcase")
 SAMPLE_RATE = 44100  # output sample rate
-N_STEPS = 60
-SCALE = "1s"
+N_STEPS = 180
+SCALE = "6s"
 MODE = "average"
 
 _grain_rng = np.random.default_rng(42)
@@ -39,64 +39,142 @@ def GRAIN_PARAMS(t: float) -> tuple[float, float]:
     grain_hop_s = _grain_rng.uniform(0.0, 1.0)
     grain_hop_s = pow(grain_hop_s, 4.0) * 4 + 0.2
     # return grain_hop_s * _grain_rng.uniform(grain_hop_s + 0.2, grain_hop_s * 3), grain_hop_s
-    return 2, 1/2
+    return 1.5, 0.5
 
-POOL_K = 90  # adaptive pool size — higher = more diverse/lower-similarity picks (default was 75)
+POOL_K = 180  # adaptive pool size — higher = more diverse/lower-similarity picks (default was 75)
 NO_REPEATS = True  # exclude previously picked segments from the pool
 
-# 10 diverse interpolation pairs — fresh selection
+# --- Cepstral blend / wipe configuration ---
+CEP_FFT = 1024       # FFT size for cepstral processing
+CEP_TAPER = 40       # quefrency boundary taper (bins)
+CEP_CURVE = 3.0      # ease curve power
+
+# Blend modes to render. Comment/uncomment as needed:
+#   'hann'              — simple Hann crossfade (reference)
+#   'cepwipe_down'      — quefrency wipe high->low (A envelope lingers)
+#   'cepwipe_up'        — quefrency wipe low->high (B envelope arrives first)
+#   'cepblend_max'      — pick larger cepstral magnitude per bin
+#   'cepblend_softmax'  — smooth dominant-feature selection (k=4)
+#   'cepblend_rms'      — additive, both signals always contribute
+#   'cepblend_min'      — spectral intersection, only shared features
+#   'cepblend_multiply' — geometric mean, spectral gate effect
+#   'cepwipe_up_down'   — alternates up and down wipe per overlap
+BLEND_LIST = [
+    # 'hann',
+    # 'cepwipe_down',
+    # 'cepwipe_up',
+    'cepwipe_up_down',
+    # 'cepblend_max',
+    # 'cepblend_softmax',
+    # 'cepblend_rms',
+    # 'cepblend_min',
+    # 'cepblend_multiply',
+]
+
+# Interpolation pairs — (file_a, time_a, file_b, time_b, description)
 PAIRS = [
-    # (file_a, time_a, file_b, time_b, description)
+    # organic -> synthetic
+    # (
+    #     "fx/Douglas Quin - Antarctica (1998) flac/01 - Emperor Penguins.flac", 30.0,
+    #     "fx/HighVoltage/High Voltage Lab - Electric Wand - 0.1 Meters. Electricity,Arc,50Hz,Large,Sparks,Tonal,Crunch,Fast,Various_01.wav", 3.0,
+    #     "Emperor penguins -> electric arc"
+    # ),
+    # # tonal -> noise
+    # (
+    #     "cello/scelsi.wav", 15.0,
+    #     # "rawNoise/1-good.wav"
+    #     "/Volumes/chrys-rescue/_final/_sounds/salamander/A1v1.wav", 0.0,
+    #     "Scelsi cello -> raw noise"
+    # ),
+    # # nature -> rhythm
+    # (
+    #     "fx/Animals/Amphibians/5104 FX Oneshot Animal Frog Chorus.wav", 2.0,
+    #     "bowls/hits.flac", 15.0,
+    #     "Frog chorus -> bowl hits"
+    # ),
+    # # voice -> machine
+    # (
+    #     "angelvox/vox-292.wav", 10.0,
+    #     "ambient propane/DRILL.WAV", 4.0,
+    #     "Processed vocal -> industrial drill"
+    # ),
+    # # underwater -> air
+    # (
+    #     "fx/British Library - Sounds of the Deep (2007) flac/05 - Weddell Seal.flac", 20.0,
+    #     "zoom-recordings/cicadas-syracuse-xy.flac", 60.0,
+    #     "Weddell seal -> cicadas"
+    # ),
+    # # instrument -> texture
+    # (
+    #     "kalimba/1=kalimba_f126-v2.wav", 1.0,
+    #     "noise/noise 11.aiff", 10.0,
+    #     "Kalimba -> noise texture"
+    # ),
+    # # rainforest -> percussion
+    # (
+    #     "fx/Douglas Quin - Caratinga; Soundscapes from Brazil's Atlantic Rainforest (2001) flac/02 - Brown Howler Monkeys.flac", 30.0,
+    #     "_drum_studies/00-Dolly.flac", 40.0,
+    #     "Howler monkeys -> drums"
+    # ),
+    # # small instrument -> scary voice
+    # (
+    #     "melodica/1.wav", 0.5,
+    #     "zoom-recordings/adalyn-scary-vox-xy.flac", 5.0,
+    #     "Melodica -> scary child voice"
+    # ),
+    # # walrus -> dense harmonic
+    # (
+    #     "fx/British Library - Sounds of the Deep (2007) flac/02 - Walrus.flac", 30.0,
+    #     "poems/Landry-Dickie_Fifteen-Saxophones_01-Fifteen-Saxophones.flac", 45.0,
+    #     "Walrus -> 15 saxophones"
+    # ),
+    # # crackling -> sustained
+    # (
+    #     "freesound/Fireworks Crackle.wav", 10.0,
+    #     "cello/scelsi-24.wav", 15.0,
+    #     "Fireworks crackle -> Scelsi cello"
+    # ),
+    # # glacier -> breakbeat
+    # (
+    #     "fx/Douglas Quin - Antarctica (1998) flac/05 - Canada Glacier.flac", 20.0,
+    #     "_drum_studies/00-Chroma 3 (Dark Dub).flac", 30.0,
+    #     "Glacier ice -> dark dub"
+    # ),
+    # # creature -> electronic
+    # (
+    #     "fx/CreatureVocals/Vocal Creature 01.wav", 2.0,
+    #     "noise/autechre.flac", 60.0,
+    #     "Creature vocal -> Autechre"
+    # ),
+    # # metallic -> melodic
+    # (
+    #     "bowls/rattle.flac", 10.0,
+    #     "Vince Guaraldi Trio - Christmas Time Is Here (Instrumental).wav", 30.0,
+    #     "Rattle -> Guaraldi jazz piano"
+    # ),
+    # # squelch -> crackle
+    # (
+    #     "fx/Squelches/FX Squelch 1.wav", 1.0,
+    #     "freesound/Fireworks Crackle.wav", 10.0,
+    #     "Squelches -> fireworks crackle"
+    # ),
+    # # candelabra -> seal
+    # (
+    #     "candelabra-hit/Marker 01.flac", 1.0,
+    #     "fx/British Library - Sounds of the Deep (2007) flac/05 - Weddell Seal.flac", 40.0,
+    #     "Candelabra hit -> Weddell seal"
+    # ),
+    # # lamp scrape -> kalimba
+    # (
+    #     "lamp-scrape/Marker 01.flac", 2.0,
+    #     "kalimba/1=kalimba_f126-v2.wav", 0.5,
+    #     "Lamp scrape -> kalimba"
+    # ),
     (
-        "fx/Douglas Quin - Antarctica (1998) flac/01 - Emperor Penguins.flac", 30.0,
-        "drumbreaks/BIGBEAT.WAV", 4.0,
-        "Emperor Penguins colony -> breakbeat"
-    ),
-    (
-        "fx/British Library - Sounds of the Deep (2007) flac/02 - Walrus.flac", 30.0,
-        "ambient propane/DRILL.WAV", 4.0,
-        "Walrus grunts -> industrial drill"
-    ),
-    (
-        "Vince Guaraldi Trio - Christmas Time Is Here (Instrumental).wav", 30.0,
-        "rawNoise/1-good.wav", 5.0,
-        "Guaraldi jazz piano -> raw noise"
-    ),
-    (
-        "fx/Douglas Quin - Antarctica (1998) flac/05 - Canada Glacier.flac", 20.0,
-        "poems/Landry-Dickie_Fifteen-Saxophones_01-Fifteen-Saxophones.flac", 45.0,
-        "Glacier ice -> 15 saxophones"
-    ),
-    (
-        "fx/CreatureVocals/Vocal Creature 01.wav", 2.0,
-        "kalimba/1=kalimba_f516-v1.wav", 0.5,
-        "Creature vocal -> kalimba"
-    ),
-    (
-        "_drum_studies/00-Chroma 3 (Dark Dub).flac", 30.0,
-        "fx/Douglas Quin - Madagascar (2002) flac/01 Ranomafana (Birds).flac", 15.0,
-        "Dark dub -> Madagascar field recording"
-    ),
-    (
-        "28808_ERH_wedding_cars.wav", 20.0,
-        "salamander/A3v15.wav", 0.5,
-        "Wedding car horns -> salamander piano"
-    ),
-    (
-        "fx/Squelches/FX Squelch 1.wav", 1.0,
-        "freesound/Fireworks Crackle.wav", 10.0,
-        "Squelches -> fireworks crackle"
-    ),
-    (
-        "candelabra-hit/Marker 01.flac", 1.0,
-        "zoom-recordings/adalyn-scary-vox-ms.flac", 8.0,
-        "Candelabra hit -> scary child voice"
-    ),
-    (
-        "lamp-scrape/Marker 01.flac", 2.0,
-        "zoom-recordings/sink-contact.flac", 3.0,
-        "Lamp scrape -> sink contact mic"
-    ),
+        "SystemShock/vEmails/english/EM0407.WAV", 20.0,
+        "poems/Alice Notley/Notley-Alice_19_Woman-with-Antlers_UPenn_11-6-06.flac", 15,
+        "assasin -> shodan"
+    )
 ]
 
 
@@ -229,7 +307,7 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
     curve_type: 'ease_out' = 1-(1-t)^p (correct for down), 'ease_in' = t^p.
     taper: bins of smooth crossover at boundary.
     phase_mode: 'matched' (default best), 'steered', 'natural', 'linear', etc.
-    merge: 'blend' (sum) or 'max' (element-wise max of weighted cepstra).
+    merge: 'blend' (wipe with mask), 'max', 'softmax', 'rms', 'min', 'multiply'.
     """
     n = min(len(a_audio), len(b_audio))
     a_audio = a_audio[:n].astype(np.float32)
@@ -285,12 +363,43 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
         if direction == 'up':
             mask = 1.0 - mask
 
-        if merge == 'max':
-            a_term = mask * a_ceps
-            b_term = (1.0 - mask) * b_ceps
-            merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
-        else:
+        if merge == 'blend':
             merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
+        else:
+            # All non-blend modes: uniform (1-t)/t crossfade, no wipe
+            a_term = (1.0 - t) * a_ceps
+            b_term = t * b_ceps
+            if merge == 'max':
+                merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
+            elif merge == 'softmax':
+                k = 4.0
+                abs_a = np.abs(a_term) ** k + eps
+                abs_b = np.abs(b_term) ** k + eps
+                w = abs_a / (abs_a + abs_b)
+                merged_ceps = w * a_term + (1.0 - w) * b_term
+            elif merge == 'rms':
+                s = np.sign(a_term + b_term + eps)
+                merged_ceps = s * np.sqrt(a_term ** 2 + b_term ** 2)
+            elif merge == 'min':
+                intersection = np.where(np.abs(a_ceps) <= np.abs(b_ceps),
+                                        a_ceps, b_ceps)
+                if t <= 0.5:
+                    t2 = t * 2.0
+                    merged_ceps = (1.0 - t2) * a_ceps + t2 * intersection
+                else:
+                    t2 = (t - 0.5) * 2.0
+                    merged_ceps = (1.0 - t2) * intersection + t2 * b_ceps
+            elif merge == 'multiply':
+                s = np.sign(a_ceps + b_ceps + eps)
+                geomean = s * np.sqrt(np.abs(a_ceps * b_ceps))
+                if t <= 0.5:
+                    t2 = t * 2.0
+                    merged_ceps = (1.0 - t2) * a_ceps + t2 * geomean
+                else:
+                    t2 = (t - 0.5) * 2.0
+                    merged_ceps = (1.0 - t2) * geomean + t2 * b_ceps
+            else:
+                merged_ceps = a_term + b_term  # fallback: sum
         merged_logmag = np.clip(np.fft.fft(merged_ceps).real[:n_freq], -20, 20)
         merged_mag = np.exp(merged_logmag)
 
@@ -323,47 +432,6 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
 
     blended = librosa.istft(result, n_fft=n_fft, hop_length=hop_length, length=n)
     return blended.astype(np.float32)
-
-
-_FFT = 1024
-_TAPER = 64
-_CURVE = 3.0
-
-def cepwipe_down(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
-    """Cepstral wipe DOWN — A's envelope lingers, B's fine structure arrives first."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode)
-
-def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
-    """Cepstral wipe UP — B's envelope arrives first, A's fine structure lingers."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='up', curve_type='ease_in', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode)
-
-def cepwipe_down_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
-    """Cepstral wipe DOWN with MAX merge — features persist, never cancel."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode, merge='max')
-
-def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
-    """Cepstral wipe UP with MAX merge — features persist, never cancel."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='up', curve_type='ease_in', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode, merge='max')
-
-def cepwipe_down_ola(segments, overlaps_s, sr=SAMPLE_RATE):
-    return _spectral_ola(segments, overlaps_s, cepwipe_down, sr)
-
-def cepwipe_up_ola(segments, overlaps_s, sr=SAMPLE_RATE):
-    return _spectral_ola(segments, overlaps_s, cepwipe_up, sr)
-
-def cepwipe_down_max_ola(segments, overlaps_s, sr=SAMPLE_RATE):
-    return _spectral_ola(segments, overlaps_s, cepwipe_down_max, sr)
-
-def cepwipe_up_max_ola(segments, overlaps_s, sr=SAMPLE_RATE):
-    return _spectral_ola(segments, overlaps_s, cepwipe_up_max, sr)
 
 
 def _spectral_ola(segments, overlaps_s, blend_fn, sr=SAMPLE_RATE):
@@ -404,14 +472,78 @@ def _spectral_ola(segments, overlaps_s, blend_fn, sr=SAMPLE_RATE):
     return out.astype(np.float32)
 
 
+def _make_blend_fn(merge, direction):
+    """Create a cepstral blend/wipe function from current config."""
+    curve_type = 'ease_out' if direction == 'down' else 'ease_in'
+    def fn(a, b, sr):
+        return cepwipe_core(a, b, sr, n_fft=CEP_FFT, hop_length=CEP_FFT // 4,
+                            direction=direction, curve_type=curve_type,
+                            curve_power=CEP_CURVE, taper=CEP_TAPER,
+                            phase_mode='matched', merge=merge)
+    return fn
 
-BLEND_MODES = {
-    'hann': granular_ola,
-    'cepwipe_down': cepwipe_down_ola,
-    'cepwipe_up': cepwipe_up_ola,
-    'cepwipe_down_max': cepwipe_down_max_ola,
-    'cepwipe_up_max': cepwipe_up_max_ola,
-}
+
+def _make_ola_fn(blend_fn):
+    """Create an OLA wrapper for a spectral blend function."""
+    def fn(segments, overlaps_s, sr=SAMPLE_RATE):
+        return _spectral_ola(segments, overlaps_s, blend_fn, sr)
+    return fn
+
+
+def _make_alternating_ola_fn(blend_fn_a, blend_fn_b):
+    """Create an OLA wrapper that alternates between two blend functions per overlap."""
+    def fn(segments, overlaps_s, sr=SAMPLE_RATE):
+        if not segments:
+            return np.array([], dtype=np.float32)
+        if len(segments) == 1:
+            return segments[0].copy()
+
+        def _ov_samples(i):
+            return int(overlaps_s[i] * sr) if i < len(overlaps_s) else 0
+
+        out = segments[0].copy()
+        fns = [blend_fn_a, blend_fn_b]
+
+        for i in range(1, len(segments)):
+            seg = segments[i]
+            ov = _ov_samples(i - 1)
+            ov = min(ov, len(out), len(seg) - 1)
+
+            if ov <= 0:
+                out = np.concatenate([out, seg])
+                continue
+
+            a_tail = out[-ov:]
+            b_head = seg[:ov]
+            blended = fns[(i - 1) % 2](a_tail, b_head, sr)
+
+            out = np.concatenate([out[:-ov], blended, seg[ov:]])
+
+        fade_n = min(1024, len(out) // 4)
+        if fade_n > 0:
+            fade_in = np.linspace(0, 1, fade_n, dtype=np.float32)
+            fade_out = np.linspace(1, 0, fade_n, dtype=np.float32)
+            out[:fade_n] *= fade_in
+            out[-fade_n:] *= fade_out
+
+        return out.astype(np.float32)
+    return fn
+
+
+# Build BLEND_MODES dynamically from BLEND_LIST + config
+BLEND_MODES = {}
+for _name in BLEND_LIST:
+    if _name == 'hann':
+        BLEND_MODES[_name] = granular_ola
+    elif _name == 'cepwipe_up_down':
+        BLEND_MODES[_name] = _make_alternating_ola_fn(
+            _make_blend_fn('blend', 'up'), _make_blend_fn('blend', 'down'))
+    elif _name.startswith('cepwipe_'):
+        _dir = _name.split('_', 1)[1]  # 'down' or 'up'
+        BLEND_MODES[_name] = _make_ola_fn(_make_blend_fn('blend', _dir))
+    elif _name.startswith('cepblend_'):
+        _merge = _name.split('_', 1)[1]  # 'max', 'softmax', etc.
+        BLEND_MODES[_name] = _make_ola_fn(_make_blend_fn(_merge, 'down'))
 
 
 async def run_interp(db: AudioDatabase, pair_idx: int,
@@ -458,6 +590,56 @@ async def run_interp(db: AudioDatabase, pair_idx: int,
     }
 
 
+def extract_and_render(result, audio_files):
+    """Extract audio segments from an interpolation result and render all blend modes."""
+    pair_idx = result['pair_idx']
+    mode = result['mode']
+    path = result['path']
+
+    if not path:
+        return
+
+    segments = []
+    overlaps = []
+    for step_info in path:
+        t = step_info['t']
+        grain_s, grain_hop_s = GRAIN_PARAMS(t)
+        overlap_s = max(0.0, grain_s - grain_hop_s)
+
+        fpath = step_info['file']
+        center = (step_info['start'] + step_info['end']) / 2.0
+        try:
+            seg = load_window(fpath, center, window_s=grain_s)
+            if len(seg) > 0:
+                segments.append(seg)
+                overlaps.append(overlap_s)
+        except Exception as e:
+            print(f"    WARN: could not load {fpath} @{center:.1f}s: {e}")
+
+    if not segments:
+        return
+
+    for blend_name, blend_fn in BLEND_MODES.items():
+        concat = blend_fn(segments, overlaps)
+        peak = np.abs(concat).max()
+        if peak > 0:
+            concat = concat * (0.9 / peak)
+
+        fname = f"pair{pair_idx:02d}_{mode}_{blend_name}.wav"
+        outpath = OUTPUT_DIR / fname
+        sf.write(str(outpath), concat, SAMPLE_RATE)
+        dur = len(concat) / SAMPLE_RATE
+        audio_files.append({
+            'pair_idx': pair_idx,
+            'mode': mode,
+            'blend': blend_name,
+            'filename': fname,
+            'duration_s': dur,
+            'n_segments': len(segments),
+        })
+        print(f"    {fname}: {dur:.1f}s ({len(segments)} segments)")
+
+
 async def main():
     OUTPUT_DIR.mkdir(exist_ok=True)
 
@@ -497,11 +679,12 @@ async def main():
         print("No valid pairs found!")
         return
 
-    # Run all interpolations
+    # Run interpolation + render audio for each query immediately
     all_results = []
+    audio_files = []
     modes = ['vggish', 'mel', 'fused']
 
-    for pair_i, (idx, fa, ta, fb, tb, desc) in enumerate(resolved_pairs):
+    for idx, fa, ta, fb, tb, desc in resolved_pairs:
         print(f"\n--- Pair {idx}: {desc} ---")
         for mode in modes:
             print(f"  {mode}...", end="", flush=True)
@@ -510,60 +693,10 @@ async def main():
                 result['description'] = desc
                 all_results.append(result)
                 print(f" {result['elapsed_s']:.2f}s ({len(result['path'])} steps)")
+                # Render audio immediately after query
+                extract_and_render(result, audio_files)
             except Exception as e:
                 print(f" ERROR: {e}")
-
-    # Extract audio and render with all blend modes
-    print(f"\nExtracting audio windows and rendering {len(BLEND_MODES)} blend modes...")
-    audio_files = []
-
-    for result in all_results:
-        pair_idx = result['pair_idx']
-        mode = result['mode']
-        path = result['path']
-
-        if not path:
-            continue
-
-        segments = []
-        overlaps = []
-        for step_info in path:
-            t = step_info['t']
-            grain_s, grain_hop_s = GRAIN_PARAMS(t)
-            overlap_s = max(0.0, grain_s - grain_hop_s)
-
-            fpath = step_info['file']
-            center = (step_info['start'] + step_info['end']) / 2.0
-            try:
-                seg = load_window(fpath, center, window_s=grain_s)
-                if len(seg) > 0:
-                    segments.append(seg)
-                    overlaps.append(overlap_s)
-            except Exception as e:
-                print(f"    WARN: could not load {fpath} @{center:.1f}s: {e}")
-
-        if not segments:
-            continue
-
-        for blend_name, blend_fn in BLEND_MODES.items():
-            concat = blend_fn(segments, overlaps)
-            peak = np.abs(concat).max()
-            if peak > 0:
-                concat = concat * (0.9 / peak)
-
-            fname = f"pair{pair_idx:02d}_{mode}_{blend_name}.wav"
-            outpath = OUTPUT_DIR / fname
-            sf.write(str(outpath), concat, SAMPLE_RATE)
-            dur = len(concat) / SAMPLE_RATE
-            audio_files.append({
-                'pair_idx': pair_idx,
-                'mode': mode,
-                'blend': blend_name,
-                'filename': fname,
-                'duration_s': dur,
-                'n_segments': len(segments),
-            })
-            print(f"  {fname}: {dur:.1f}s ({len(segments)} segments)")
 
     # Write markdown report
     print("\nWriting report...")
