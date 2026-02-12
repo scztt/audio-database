@@ -105,7 +105,13 @@ class AudioDatabase:
 
         Processes files sequentially. VGGish and Mel run in the thread pool
         for each file, but only one file at a time to avoid memory bloat.
+
+        Progress callback receives (current_file_index, total_files, filename)
+        and optionally can be called with keyword style if it accepts **kwargs.
+        After completion, the return dict includes duration_s for total audio processed.
         """
+        import os
+
         folder = folder or str(self.sounds_root)
         models = models or list(MODEL_CONFIGS.keys())
         model_hashes = {m: model_settings_hash(m) for m in models}
@@ -115,20 +121,42 @@ class AudioDatabase:
         analyzed = 0
         skipped = 0
         errors = 0
+        duration_processed = 0.0  # cumulative audio seconds
+
+        # Estimate total audio duration from file sizes (rough: ~2 bytes/sample at 16kHz)
+        # This is fast since it only stats files, doesn't read them.
+        sample_rate = MODEL_CONFIGS[models[0]]['sample_rate']
+        total_size = 0
+        for p in paths:
+            try:
+                total_size += os.path.getsize(p)
+            except OSError:
+                pass
+        # Rough estimate: WAV is ~2 bytes/sample mono 16-bit @ sample_rate
+        estimated_total_duration = total_size / (sample_rate * 2)
 
         for i, fpath in enumerate(paths):
             if on_progress:
-                on_progress(i, total, fpath.name)
+                on_progress(i, total, fpath.name,
+                            duration_processed=duration_processed,
+                            estimated_total_duration=estimated_total_duration)
 
             needed = models_needing_analysis(fpath, model_hashes)
             if not needed:
+                # Estimate duration for skipped files from file size
+                try:
+                    fsize = os.path.getsize(fpath)
+                    duration_processed += fsize / (sample_rate * 2)
+                except OSError:
+                    pass
                 skipped += 1
                 continue
 
             try:
-                await asyncio.to_thread(
+                file_duration = await asyncio.to_thread(
                     self._analyze_file_sync, fpath, needed,
                 )
+                duration_processed += file_duration
                 analyzed += 1
             except Exception as e:
                 log.error("Error analyzing %s: %s: %s", fpath, type(e).__name__, e)
@@ -141,7 +169,9 @@ class AudioDatabase:
         gc.collect()
 
         if on_progress:
-            on_progress(total, total, "done")
+            on_progress(total, total, "done",
+                        duration_processed=duration_processed,
+                        estimated_total_duration=estimated_total_duration)
 
         return {
             'analyzed': analyzed,
@@ -149,13 +179,15 @@ class AudioDatabase:
             'skipped': skipped,
             'errors': errors,
             'models': models,
+            'duration_s': duration_processed,
         }
 
-    def _analyze_file_sync(self, fpath: Path, models: List[str]):
+    def _analyze_file_sync(self, fpath: Path, models: List[str]) -> float:
         """Analyze a single file with the given models.
 
         Loads audio once, runs each model sequentially, writes sidecar.
         Runs in a thread via asyncio.to_thread from analyze().
+        Returns audio duration in seconds.
         """
         import warnings
 
@@ -167,6 +199,8 @@ class AudioDatabase:
             warnings.simplefilter("ignore", UserWarning)
             warnings.simplefilter("ignore", FutureWarning)
             y, sr = librosa.load(str(fpath), sr=sample_rate, mono=True)
+
+        duration = len(y) / sr
 
         for model_name in models:
             config = MODEL_CONFIGS[model_name]
@@ -185,6 +219,7 @@ class AudioDatabase:
             del result
 
         del y
+        return duration
 
     async def analyze_file(
         self, audio_path: str,

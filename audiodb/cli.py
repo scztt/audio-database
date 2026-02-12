@@ -39,10 +39,38 @@ def _progress_bar(desc="Processing"):
     """Return (bar, callback) for use with db methods."""
     bar = tqdm(desc=desc, unit="file")
 
-    def on_progress(cur, total, msg):
+    def on_progress(cur, total, msg, **kwargs):
         bar.total = total
         bar.n = cur
         bar.set_postfix_str(msg)
+        bar.refresh()
+
+    return bar, on_progress
+
+
+def _duration_progress_bar(desc="Analyzing"):
+    """Return (bar, callback) with duration-based ETA for analyze.
+
+    ETA is computed from cumulative audio duration processed vs estimated total.
+    Falls back to file-count progress if duration info isn't available yet.
+    """
+    bar = tqdm(desc=desc, unit="s", bar_format=(
+        "{desc}: {percentage:3.0f}%|{bar}| "
+        "{n:.0f}/{total:.0f}s audio "
+        "[{elapsed}<{remaining}, {rate_fmt}, {postfix}]"
+    ))
+    def on_progress(cur, total, msg, **kwargs):
+        dur = kwargs.get('duration_processed', 0.0)
+        est_total = kwargs.get('estimated_total_duration', 0.0)
+
+        if est_total > 0:
+            bar.total = est_total
+            bar.n = dur
+        else:
+            bar.total = total
+            bar.n = cur
+
+        bar.set_postfix_str(f"{cur}/{total} files, {msg}")
         bar.refresh()
 
     return bar, on_progress
@@ -60,7 +88,7 @@ def analyze(
     """Analyze audio files and write sidecar features."""
     async def _run_analyze():
         db = _make_db(folder)
-        bar, on_progress = _progress_bar("Analyzing")
+        bar, on_progress = _duration_progress_bar("Analyzing")
         result = await db.analyze(
             folder, models=models or None, on_progress=on_progress,
         )
