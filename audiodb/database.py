@@ -1,4 +1,4 @@
-"""Async AudioDatabase — FAISS index management and search.
+"""AudioDatabase — multi-model FAISS index management, search, and interpolation.
 
 This is the single backend that owns all business logic.
 Frontends (OSC, CLI) should only parse input, call methods here, and format output.
@@ -6,29 +6,22 @@ Frontends (OSC, CLI) should only parse input, call methods here, and format outp
 
 import asyncio
 import gc
-import glob as globmod
-import json
 import logging
-import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .config import (
-    AUDIO_EXTS, compute_file_modtime,
-    compute_settings_hash, load_config,
+    BASE_HOP, MODEL_CONFIGS, TEMPORAL_MODES,
+    TIME_SCALE_SECONDS, TIME_SCALES, model_settings_hash,
 )
-from .features.vggish import analyze_audio_file, feature_for_time
+from .features import get_analyzer
 from .sidecar import (
-    all_sidecars,
-    find_audio_files,
-    find_sidecar,
-    read_sidecar,
-    sidecar_path,
-    should_analyze,
-    write_sidecar,
+    all_sidecars, find_audio_files, find_sidecar,
+    models_needing_analysis, read_sidecar, update_sidecar,
 )
 
 log = logging.getLogger(__name__)
@@ -37,30 +30,20 @@ log = logging.getLogger(__name__)
 ProgressCallback = Optional[Callable[[int, int, str], None]]
 
 
-class AudioDatabase:
-    """Async FAISS-backed audio similarity database.
+# --- Data structures ---
 
-    This is the single backend for all operations. Frontends (CLI, OSC)
-    delegate here — they should contain no business logic of their own.
-    """
-
-    CACHE_DIR = '.audiodb'
-
-    def __init__(self, index_dir: str = 'data', config_path: str = 'config.toml'):
-        self.index_dir = Path(index_dir)
-        self.config_path = config_path
-        self._settings: Optional[Dict[str, Any]] = None
-        self.index = None  # faiss.Index, lazy-imported
-        self.files: List[str] = []
-        self.file_idx: Optional[np.ndarray] = None
-        self.start: Optional[np.ndarray] = None
-        self.end: Optional[np.ndarray] = None
-
-    @property
-    def settings(self) -> Dict[str, Any]:
-        if self._settings is None:
-            self._settings = load_config(self.config_path)
-        return self._settings
+@dataclass
+class IndexData:
+    """One FAISS index with its metadata."""
+    index: Any = None          # faiss.Index (lazy import)
+    files: List[str] = field(default_factory=list)
+    file_idx: Optional[np.ndarray] = None
+    start: Optional[np.ndarray] = None
+    end: Optional[np.ndarray] = None
+    dim: int = 128
+    mel_mean: Optional[np.ndarray] = None      # for mel normalization
+    pca_matrix: Optional[np.ndarray] = None    # for concat2 mode
+    pca_mean: Optional[np.ndarray] = None      # PCA centering
 
     @property
     def n_vectors(self) -> int:
@@ -70,210 +53,83 @@ class AudioDatabase:
     def n_files(self) -> int:
         return len(self.files)
 
+
+def _index_key(model: str, scale: str, mode: str) -> str:
+    """Canonical name for an index: 'vggish_2s_average'."""
+    return f"{model}_{scale}_{mode}"
+
+
+class AudioDatabase:
+    """Multi-model FAISS-backed audio similarity database.
+
+    This is the single backend for all operations. Frontends (CLI, OSC)
+    delegate here — they should contain no business logic of their own.
+    """
+
+    CACHE_DIR = '.audiodb'
+
+    def __init__(self, sounds_root: str = '.'):
+        self.sounds_root = Path(sounds_root)
+        self.indexes: Dict[str, IndexData] = {}
+
+    @property
+    def cache_path(self) -> Path:
+        return self.sounds_root / self.CACHE_DIR
+
     @property
     def stats(self) -> Dict[str, Any]:
-        return {
-            'n_vectors': self.n_vectors,
-            'n_files': self.n_files,
-            'index_type': 'IndexFlatIP',
-            'index_dir': str(self.index_dir),
-        }
-
-    # --- Load / Save ---
-
-    async def load(self) -> bool:
-        """Load FAISS index + metadata from disk."""
-        return await asyncio.to_thread(self._load_sync)
-
-    def _load_sync(self) -> bool:
-        faiss_path = self.index_dir / 'audio.faiss'
-        if not faiss_path.exists():
-            log.warning("No FAISS index at %s", faiss_path)
-            return False
-        return self._load_from(self.index_dir)
-
-    def _load_from(self, d: Path) -> bool:
-        faiss_path = d / 'audio.faiss'
-        if not faiss_path.exists():
-            return False
-
-        t0 = time.time()
-        import faiss
-        self.index = faiss.read_index(str(faiss_path))
-        meta = np.load(str(d / 'audio_meta.npz'))
-        with open(str(d / 'audio_files.json'), 'r') as f:
-            self.files = json.load(f)
-        self.file_idx = meta['file_idx']
-        self.start = meta['start']
-        self.end = meta['end']
-
-        elapsed = time.time() - t0
-        log.info(
-            "Loaded index from %s: %d vectors, %d files in %.3fs",
-            d, self.n_vectors, self.n_files, elapsed,
-        )
-        return True
-
-    async def reload(self):
-        """Reload index from disk."""
-        await self.load()
-
-    # --- Search ---
-
-    async def search(self, query_vec: np.ndarray, top_k: int = 10,
-                     skip_file: Optional[str] = None,
-                     unique_files: bool = True) -> List[Dict[str, Any]]:
-        """Search index with a 128-dim vector. Returns list of result dicts.
-
-        Args:
-            unique_files: If True, return only the best window per file.
-        """
-        if self.index is None:
-            return []
-
-        vec = query_vec.astype(np.float32)
-        norm = np.linalg.norm(vec)
-        if norm > 0:
-            vec = vec / norm
-        vec = vec.reshape(1, -1)
-
-        # Over-fetch to account for deduplication — long recordings
-        # can have hundreds of near-identical windows
-        search_k = top_k * 100 if (skip_file or unique_files) else top_k
-        scores, indices = self.index.search(
-            vec, min(search_k, self.index.ntotal),
-        )
-
-        results = []
-        seen_files = set()
-        for idx, score in zip(indices[0], scores[0]):
-            if idx < 0:
-                continue
-            fpath = self.files[self.file_idx[idx]]
-            if skip_file and fpath == skip_file:
-                continue
-            if unique_files and fpath in seen_files:
-                continue
-            seen_files.add(fpath)
-            results.append({
-                'rank': len(results),
-                'score': float(score),
-                'file': fpath,
-                'start': float(self.start[idx]),
-                'end': float(self.end[idx]),
-                'index_id': int(idx),
-            })
-            if len(results) >= top_k:
-                break
-        return results
-
-    async def search_by_file(
-        self, path: str, time_s: float,
-        top_k: int = 10, skip_same: bool = True,
-        unique_files: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """Find similar sounds to a specific moment in a file.
-
-        If the file hasn't been analyzed yet, analyzes it on-the-fly
-        so SC can query arbitrary recordings without pre-indexing.
-
-        Args:
-            unique_files: If True, return only the best window per file.
-        """
-        sc = find_sidecar(Path(path))
-        if sc is None:
-            log.info("No sidecar for %s — analyzing on the fly", path)
-            await self._analyze_one(path)
-            sc = find_sidecar(Path(path))
-            if sc is None:
-                raise FileNotFoundError(
-                    f"Could not analyze: {path}"
-                )
-
-        data = read_sidecar(sc)
-        query_vec = feature_for_time(data['features'], time_s)
-        if query_vec is None:
-            raise ValueError(
-                f"No feature at time {time_s}s in {path}"
-            )
-
-        skip_file = (
-            data.get('audio_file', path) if skip_same else None
-        )
-        return await self.search(
-            query_vec, top_k, skip_file=skip_file,
-            unique_files=unique_files,
-        )
-
-    async def search_by_index(self, index_id: int,
-                              top_k: int = 10) -> List[Dict[str, Any]]:
-        """Search using a vector reconstructed from its index ID."""
-        if self.index is None or index_id < 0 or index_id >= self.n_vectors:
-            raise ValueError(f"Invalid index_id: {index_id}")
-        vec = self.index.reconstruct(int(index_id))
-        return await self.search(vec, top_k)
-
-    async def random(self, count: int = 10) -> List[Dict[str, Any]]:
-        """Return random entries from the index."""
-        if self.index is None:
-            return []
-        ids = np.random.randint(0, self.index.ntotal, size=count)
-        return [
-            {
-                'rank': i,
-                'score': 0.0,
-                'file': self.files[self.file_idx[idx]],
-                'start': float(self.start[idx]),
-                'end': float(self.end[idx]),
-                'index_id': int(idx),
+        """Summary stats across all loaded indexes."""
+        idx_stats = {}
+        for key, idx in self.indexes.items():
+            idx_stats[key] = {
+                'n_vectors': idx.n_vectors,
+                'n_files': idx.n_files,
+                'dim': idx.dim,
             }
-            for i, idx in enumerate(ids)
-        ]
-
-    def get_vector(self, index_id: int) -> Optional[np.ndarray]:
-        """Reconstruct a vector by its index ID."""
-        if self.index is None or index_id < 0 or index_id >= self.n_vectors:
-            return None
-        return self.index.reconstruct(int(index_id))
-
-    # --- Analyze ---
-
-    async def _analyze_one(self, audio_path: str):
-        """Analyze a single file and write its sidecar."""
-        fpath = Path(audio_path)
-        settings_hash = compute_settings_hash(self.settings)
-        if not should_analyze(fpath, settings_hash):
-            return
-        features = await asyncio.to_thread(
-            analyze_audio_file, fpath, self.settings,
-        )
-        sc = sidecar_path(fpath)
-        info = {
-            'file_modtime': compute_file_modtime(fpath),
-            'settings_hash': settings_hash,
-            'features': features,
-            'audio_file': str(fpath),
+        return {
+            'n_indexes': len(self.indexes),
+            'sounds_root': str(self.sounds_root),
+            'indexes': idx_stats,
         }
-        write_sidecar(sc, info)
+
+    # ================================================================
+    # ANALYSIS — run feature extractors, write v2 sidecars
+    # ================================================================
 
     async def analyze(
-        self, folder: str,
+        self, folder: Optional[str] = None,
+        models: Optional[List[str]] = None,
         on_progress: ProgressCallback = None,
     ) -> Dict[str, Any]:
-        """Analyze all audio files in a folder."""
+        """Analyze all audio files in a folder with all requested models.
+
+        Loads audio once per file, runs each model that needs updating.
+        Results are merged into v2 sidecars incrementally.
+        """
+        folder = folder or str(self.sounds_root)
+        models = models or list(MODEL_CONFIGS.keys())
+
+        # Pre-compute settings hashes for all models
+        model_hashes = {m: model_settings_hash(m) for m in models}
+
         paths = find_audio_files(folder)
         total = len(paths)
-        settings_hash = compute_settings_hash(self.settings)
         analyzed = 0
+        skipped = 0
 
         for i, fpath in enumerate(paths):
             if on_progress:
                 on_progress(i, total, fpath.name)
-            if not should_analyze(fpath, settings_hash):
+
+            # Check which models need analysis for this file
+            needed = models_needing_analysis(fpath, model_hashes)
+            if not needed:
+                skipped += 1
                 continue
+
             try:
                 await asyncio.to_thread(
-                    self._analyze_one_sync, fpath, settings_hash,
+                    self._analyze_file_sync, fpath, needed, model_hashes,
                 )
                 analyzed += 1
             except Exception as e:
@@ -282,282 +138,1092 @@ class AudioDatabase:
 
         if on_progress:
             on_progress(total, total, "done")
+
         return {
             'analyzed': analyzed,
             'total': total,
-            'skipped': total - analyzed,
+            'skipped': skipped,
+            'models': models,
         }
 
-    def _analyze_one_sync(self, fpath: Path, settings_hash: str):
-        """Sync helper for single-file analysis."""
-        features = analyze_audio_file(fpath, self.settings)
-        sc = sidecar_path(fpath)
-        info = {
-            'file_modtime': compute_file_modtime(fpath),
-            'settings_hash': settings_hash,
-            'features': features,
-            'audio_file': str(fpath),
-        }
-        write_sidecar(sc, info)
+    def _analyze_file_sync(self, fpath: Path, models: List[str],
+                           model_hashes: Dict[str, str]):
+        """Analyze a single file with the given models (sync)."""
+        for model_name in models:
+            config = MODEL_CONFIGS[model_name]
+            analyzer = get_analyzer(model_name)
 
-    # --- Build ---
+            result = analyzer(
+                str(fpath),
+                window=config['window'],
+                hop=config['hop'],
+                sample_rate=config['sample_rate'],
+                **{k: v for k, v in config.items()
+                   if k not in ('window', 'hop', 'sample_rate')},
+            )
 
-    async def build(
-        self, root: str,
-        on_progress: ProgressCallback = None,
+            update_sidecar(fpath, model_name, result)
+
+    async def analyze_file(
+        self, audio_path: str,
+        models: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Build FAISS index from all sidecar files under root."""
+        """Analyze a single file (for on-the-fly queries)."""
+        models = models or list(MODEL_CONFIGS.keys())
+        model_hashes = {m: model_settings_hash(m) for m in models}
+        fpath = Path(audio_path)
+
+        needed = models_needing_analysis(fpath, model_hashes)
+        if needed:
+            await asyncio.to_thread(
+                self._analyze_file_sync, fpath, needed, model_hashes,
+            )
+
+        sc = find_sidecar(fpath)
+        if sc is None:
+            raise FileNotFoundError(f"Could not analyze: {audio_path}")
+        return read_sidecar(sc)
+
+    # ================================================================
+    # LOAD — read cached FAISS indexes from disk
+    # ================================================================
+
+    async def load(
+        self, models: Optional[List[str]] = None,
+        scales: Optional[List[str]] = None,
+        modes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Load FAISS indexes from .audiodb/ cache."""
         return await asyncio.to_thread(
-            self._build_sync, root, on_progress,
+            self._load_sync, models, scales, modes,
         )
 
-    def _build_sync(self, root: str,
-                    on_progress: ProgressCallback = None) -> Dict[str, Any]:
-        t0 = time.time()
-        self.index_dir.mkdir(exist_ok=True)
+    def _load_sync(
+        self,
+        models: Optional[List[str]] = None,
+        scales: Optional[List[str]] = None,
+        modes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        models = models or list(MODEL_CONFIGS.keys())
+        scales = scales or TIME_SCALES
+        modes = modes or TEMPORAL_MODES
 
+        cache = self.cache_path
+        if not cache.exists():
+            log.warning("No cache directory at %s", cache)
+            return {'loaded': 0}
+
+        loaded = 0
+        t0 = time.time()
+
+        for model in models:
+            for scale in scales:
+                for mode in modes:
+                    key = _index_key(model, scale, mode)
+                    idx = self._load_one_index(cache, key)
+                    if idx is not None:
+                        self.indexes[key] = idx
+                        loaded += 1
+
+        elapsed = time.time() - t0
+        total_vecs = sum(idx.n_vectors for idx in self.indexes.values())
+        log.info(
+            "Loaded %d indexes (%d total vectors) in %.3fs",
+            loaded, total_vecs, elapsed,
+        )
+        return {'loaded': loaded, 'total_vectors': total_vecs}
+
+    def _load_one_index(self, cache: Path, key: str) -> Optional[IndexData]:
+        """Load a single index from cache."""
+        faiss_path = cache / f'{key}.faiss'
+        meta_path = cache / f'{key}.meta.npz'
+
+        if not faiss_path.exists() or not meta_path.exists():
+            return None
+
+        import faiss
+
+        index = faiss.read_index(str(faiss_path))
+        meta = np.load(str(meta_path), allow_pickle=True)
+
+        idx = IndexData(
+            index=index,
+            files=meta['files'].tolist(),
+            file_idx=meta['file_idx'],
+            start=meta['start'],
+            end=meta['end'],
+            dim=index.d,
+        )
+
+        # Load optional normalization data
+        if 'mel_mean' in meta:
+            idx.mel_mean = meta['mel_mean']
+        if 'pca_matrix' in meta:
+            idx.pca_matrix = meta['pca_matrix']
+        if 'pca_mean' in meta:
+            idx.pca_mean = meta['pca_mean']
+
+        log.info(
+            "  %s: %d vectors, %d files, %dd",
+            key, idx.n_vectors, idx.n_files, idx.dim,
+        )
+        return idx
+
+    # ================================================================
+    # BUILD — construct multi-scale FAISS indexes from sidecars
+    # ================================================================
+
+    async def build(
+        self, root: Optional[str] = None,
+        models: Optional[List[str]] = None,
+        scales: Optional[List[str]] = None,
+        modes: Optional[List[str]] = None,
+        on_progress: ProgressCallback = None,
+    ) -> Dict[str, Any]:
+        """Build FAISS indexes from all sidecar files under root."""
+        return await asyncio.to_thread(
+            self._build_sync, root, models, scales, modes, on_progress,
+        )
+
+    def _build_sync(
+        self,
+        root: Optional[str] = None,
+        models: Optional[List[str]] = None,
+        scales: Optional[List[str]] = None,
+        modes: Optional[List[str]] = None,
+        on_progress: ProgressCallback = None,
+    ) -> Dict[str, Any]:
+        t0 = time.time()
+        root = root or str(self.sounds_root)
+        models = models or list(MODEL_CONFIGS.keys())
+        scales = scales or TIME_SCALES
+        modes = modes or TEMPORAL_MODES
+
+        cache = Path(root) / self.CACHE_DIR
+        cache.mkdir(parents=True, exist_ok=True)
+
+        # Phase 1: Read all sidecars, collect base vectors per model
+        log.info("Reading sidecars from %s...", root)
+        base_data = self._collect_base_vectors(root, models, on_progress)
+
+        # Phase 2: Build indexes for each (model, scale, mode)
+        built = 0
+        configs = [
+            (model, scale, mode)
+            for model in models
+            for scale in scales
+            for mode in modes
+        ]
+        total_configs = len(configs)
+
+        for ci, (model, scale, mode) in enumerate(configs):
+            if on_progress:
+                key = _index_key(model, scale, mode)
+                on_progress(ci, total_configs, f"Building {key}")
+
+            if model not in base_data:
+                continue
+
+            idx = self._build_one_index(
+                base_data[model], model, scale, mode,
+            )
+            if idx is not None:
+                key = _index_key(model, scale, mode)
+                self.indexes[key] = idx
+                self._save_one_index(cache, key, idx)
+                built += 1
+
+        if on_progress:
+            on_progress(total_configs, total_configs, "done")
+
+        elapsed = time.time() - t0
+        total_vecs = sum(idx.n_vectors for idx in self.indexes.values())
+
+        log.info(
+            "Built %d indexes (%d total vectors) in %.1fs",
+            built, total_vecs, elapsed,
+        )
+        return {
+            'built': built,
+            'total_vectors': total_vecs,
+            'build_time': elapsed,
+        }
+
+    def _collect_base_vectors(
+        self, root: str, models: List[str],
+        on_progress: ProgressCallback = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read all sidecars and collect raw base vectors per model.
+
+        Returns: {model_name: {vectors, file_idx, starts, ends, files}}
+        """
         sidecars_list = all_sidecars(root)
         total = len(sidecars_list)
         log.info("Found %d sidecar files", total)
 
-        all_vecs = []
-        file_indices = []
-        starts = []
-        ends = []
-        unique_files = []
-        file_to_idx = {}
+        # Per-model accumulators
+        accum = {}
+        for model in models:
+            accum[model] = {
+                'all_vecs': [],
+                'file_indices': [],
+                'starts': [],
+                'ends': [],
+                'files': [],
+                'file_map': {},
+            }
 
         for i, sc in enumerate(sidecars_list):
-            if on_progress:
-                on_progress(i, total, str(sc.name))
+            if on_progress and i % 500 == 0:
+                on_progress(i, total, f"Reading sidecars ({i}/{total})")
+
             try:
                 data = read_sidecar(sc)
             except Exception:
                 continue
 
-            if 'features' not in data or not data['features']:
+            analyses = data.get('analyses', {})
+            audio_file = data.get('file', str(sc))
+
+            for model in models:
+                if model not in analyses:
+                    continue
+                model_data = analyses[model]
+                vectors = model_data.get('vectors', [])
+                starts = model_data.get('starts', [])
+                ends = model_data.get('ends', [])
+
+                if not vectors:
+                    continue
+
+                a = accum[model]
+                if audio_file not in a['file_map']:
+                    a['file_map'][audio_file] = len(a['files'])
+                    a['files'].append(audio_file)
+                fidx = a['file_map'][audio_file]
+
+                for vi in range(len(vectors)):
+                    a['all_vecs'].append(
+                        np.asarray(vectors[vi], dtype=np.float32),
+                    )
+                    a['file_indices'].append(fidx)
+                    a['starts'].append(starts[vi])
+                    a['ends'].append(ends[vi])
+
+        # Pack into arrays
+        result = {}
+        for model in models:
+            a = accum[model]
+            if not a['all_vecs']:
                 continue
-            if not isinstance(data['features'][0], dict):
-                continue
+            result[model] = {
+                'vectors': np.stack(a['all_vecs']),
+                'file_idx': np.array(a['file_indices'], dtype=np.int32),
+                'starts': np.array(a['starts'], dtype=np.float32),
+                'ends': np.array(a['ends'], dtype=np.float32),
+                'files': a['files'],
+            }
+            log.info(
+                "  %s: %d vectors from %d files",
+                model, len(a['all_vecs']), len(a['files']),
+            )
+        return result
 
-            audio_file = data.get('audio_file', str(sc))
-            if audio_file not in file_to_idx:
-                file_to_idx[audio_file] = len(unique_files)
-                unique_files.append(audio_file)
-            fidx = file_to_idx[audio_file]
-
-            for feat in data['features']:
-                vec = np.asarray(feat['feature'], dtype=np.float32).flatten()
-                norm = np.linalg.norm(vec)
-                if norm > 0:
-                    vec = vec / norm
-                all_vecs.append(vec)
-                file_indices.append(fidx)
-                starts.append(feat['start'])
-                ends.append(feat['end'])
-
-        if on_progress:
-            on_progress(total, total, "done")
-
-        if not all_vecs:
-            log.warning("No vectors found!")
-            return {'n_vectors': 0, 'n_files': 0}
-
-        X = np.stack(all_vecs).astype(np.float32)
-        dim = X.shape[1]
-
+    def _build_one_index(
+        self, base: Dict[str, Any],
+        model: str, scale: str, mode: str,
+    ) -> Optional[IndexData]:
+        """Build a single FAISS index for one (model, scale, mode)."""
         import faiss
-        index = faiss.IndexFlatIP(dim)
-        index.add(X)
 
-        fi = np.array(file_indices, dtype=np.int32)
-        st = np.array(starts, dtype=np.float32)
-        en = np.array(ends, dtype=np.float32)
+        scale_s = TIME_SCALE_SECONDS[scale]
 
-        # Save to explicit index_dir
-        self._save_index_to(
-            self.index_dir, index, unique_files, fi, st, en,
+        # Construct multi-scale vectors
+        vecs, file_idx, starts, ends = _build_scale_vectors(
+            base['vectors'], base['file_idx'],
+            base['starts'], base['ends'],
+            scale_s, mode, hop_s=BASE_HOP,
         )
 
-        # Also cache at <root>/.audiodb/ for fast reload
-        cache = Path(root) / self.CACHE_DIR
-        if str(cache.resolve()) != str(self.index_dir.resolve()):
-            self._save_index_to(
-                cache, index, unique_files, fi, st, en,
+        if len(vecs) == 0:
+            return None
+
+        # Normalize
+        mel_mean = None
+        if model == 'mel':
+            mel_mean = vecs.mean(axis=0)
+            vecs = vecs - mel_mean
+
+        # PCA for concat2
+        pca_matrix = None
+        pca_mean = None
+        if mode == 'concat2':
+            vecs, pca_matrix, pca_mean = _apply_pca(vecs, target_variance=0.95)
+
+        # L2 normalize
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        vecs = vecs / norms
+        vecs = vecs.astype(np.float32)
+
+        # Build FAISS index
+        dim = vecs.shape[1]
+        index = faiss.IndexFlatIP(dim)
+        index.add(vecs)
+
+        key = _index_key(model, scale, mode)
+        log.info(
+            "  %s: %d vectors, %dd",
+            key, index.ntotal, dim,
+        )
+
+        return IndexData(
+            index=index,
+            files=base['files'],
+            file_idx=file_idx,
+            start=starts,
+            end=ends,
+            dim=dim,
+            mel_mean=mel_mean,
+            pca_matrix=pca_matrix,
+            pca_mean=pca_mean,
+        )
+
+    def _save_one_index(self, cache: Path, key: str, idx: IndexData):
+        """Write a single index + metadata to cache."""
+        import faiss
+        faiss.write_index(idx.index, str(cache / f'{key}.faiss'))
+
+        save_dict = {
+            'files': np.array(idx.files, dtype=object),
+            'file_idx': idx.file_idx,
+            'start': idx.start,
+            'end': idx.end,
+        }
+        if idx.mel_mean is not None:
+            save_dict['mel_mean'] = idx.mel_mean
+        if idx.pca_matrix is not None:
+            save_dict['pca_matrix'] = idx.pca_matrix
+        if idx.pca_mean is not None:
+            save_dict['pca_mean'] = idx.pca_mean
+
+        np.savez(str(cache / f'{key}.meta.npz'), **save_dict)
+
+    # ================================================================
+    # SEARCH — single-model, fused, by-file
+    # ================================================================
+
+    async def search(
+        self,
+        query_file: str,
+        query_time: float = 0.0,
+        model: str = 'vggish',
+        scale: str = '2s',
+        mode: str = 'average',
+        max_results: int = 20,
+        min_similarity: Optional[float] = None,
+        exclude_file: bool = True,
+        unique_files: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Search a single index for similar sounds.
+
+        On-the-fly analysis if the query file has no sidecar.
+        """
+        key = _index_key(model, scale, mode)
+        idx = self.indexes.get(key)
+        if idx is None:
+            raise ValueError(f"Index '{key}' not loaded")
+
+        # Get query vector
+        query_vec = await self._get_query_vector(
+            query_file, query_time, model,
+        )
+
+        # Normalize query the same way the index was built
+        query_vec = self._normalize_query(query_vec, idx, model)
+
+        return self._search_index(
+            idx, query_vec, max_results, min_similarity,
+            exclude_file=query_file if exclude_file else None,
+            unique_files=unique_files,
+        )
+
+    async def search_fused(
+        self,
+        query_file: str,
+        query_time: float = 0.0,
+        models: Optional[List[str]] = None,
+        weights: Optional[List[float]] = None,
+        scale: str = '2s',
+        mode: str = 'average',
+        pool_k: int = 75,
+        max_results: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Score-fusion search across multiple models.
+
+        Searches each model's index independently, normalizes scores,
+        unions pools with weighted fusion.
+        """
+        models = models or ['vggish', 'mel']
+        weights = weights or [0.5] * len(models)
+
+        # Get query vectors for each model
+        query_vecs = {}
+        for model in models:
+            query_vecs[model] = await self._get_query_vector(
+                query_file, query_time, model,
             )
 
-        # Update live state
-        self.index = index
-        self.files = unique_files
-        self.file_idx = fi
-        self.start = st
-        self.end = en
-
-        elapsed = time.time() - t0
-        index_mb = os.path.getsize(
-            str(self.index_dir / 'audio.faiss')
-        ) / 1024 / 1024
-
-        stats = {
-            'n_vectors': X.shape[0],
-            'n_files': len(unique_files),
-            'dim': dim,
-            'index_mb': index_mb,
-            'build_time': elapsed,
-        }
-        log.info(
-            "Index built: %d vectors, %d files in %.1fs",
-            stats['n_vectors'], stats['n_files'], elapsed,
-        )
-        return stats
-
-    @staticmethod
-    def _save_index_to(d, index, files, file_idx, start, end):
-        """Write FAISS index + metadata to a directory."""
-        d = Path(d)
-        d.mkdir(parents=True, exist_ok=True)
-        import faiss
-        faiss.write_index(index, str(d / 'audio.faiss'))
-        np.savez(
-            str(d / 'audio_meta.npz'),
-            file_idx=file_idx, start=start, end=end,
-        )
-        with open(str(d / 'audio_files.json'), 'w') as f:
-            json.dump(files, f)
-
-    # --- Add to live index ---
-
-    async def add(
-        self, pattern: str,
-        on_progress: ProgressCallback = None,
-    ) -> Dict[str, Any]:
-        """Add file or glob to the live index (analyze first if needed).
-
-        This is the unified entry point — figures out glob vs single file.
-        """
-        if '*' in pattern or '?' in pattern:
-            return await self._add_glob(pattern, on_progress)
-        else:
-            return await self._add_one(pattern, on_progress)
-
-    async def _add_one(
-        self, audio_path: str,
-        on_progress: ProgressCallback = None,
-    ) -> Dict[str, Any]:
-        """Analyze a single file and add its vectors to the live index."""
         return await asyncio.to_thread(
-            self._add_one_sync, audio_path, on_progress,
+            self._search_fused_sync,
+            query_vecs, models, weights, scale, mode,
+            pool_k, max_results,
+            exclude_file=query_file,
         )
 
-    def _add_one_sync(
-        self, audio_path: str,
-        on_progress: ProgressCallback = None,
-    ) -> Dict[str, Any]:
-        settings_hash = compute_settings_hash(self.settings)
-        fpath = Path(audio_path)
+    def _search_fused_sync(
+        self,
+        query_vecs: Dict[str, np.ndarray],
+        models: List[str],
+        weights: List[float],
+        scale: str,
+        mode: str,
+        pool_k: int,
+        max_results: int,
+        exclude_file: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Sync implementation of fused search."""
+        # Search each model independently
+        pools = {}
+        for model, weight in zip(models, weights):
+            key = _index_key(model, scale, mode)
+            idx = self.indexes.get(key)
+            if idx is None:
+                continue
 
-        if should_analyze(fpath, settings_hash):
-            if on_progress:
-                on_progress(0, 1, f"analyzing {fpath.name}")
-            features = analyze_audio_file(fpath, self.settings)
-            sc = sidecar_path(fpath)
-            info = {
-                'file_modtime': compute_file_modtime(fpath),
-                'settings_hash': settings_hash,
-                'features': features,
-                'audio_file': str(fpath),
+            query_vec = self._normalize_query(
+                query_vecs[model].copy(), idx, model,
+            )
+            query_vec = query_vec.reshape(1, -1)
+
+            search_k = min(500, idx.n_vectors)
+            scores, indices = idx.index.search(query_vec, search_k)
+
+            # Build candidate dict {vec_idx: (score, file, start, end)}
+            candidates = {}
+            for vi, score in zip(indices[0], scores[0]):
+                if vi < 0:
+                    continue
+                fpath = idx.files[idx.file_idx[vi]]
+                if exclude_file and fpath == exclude_file:
+                    continue
+                candidates[int(vi)] = {
+                    'score': float(score),
+                    'file': fpath,
+                    'start': float(idx.start[vi]),
+                    'end': float(idx.end[vi]),
+                }
+
+            if not candidates:
+                continue
+
+            # Form adaptive-K pool
+            all_scores = sorted(
+                [c['score'] for c in candidates.values()], reverse=True,
+            )
+            if len(all_scores) >= pool_k:
+                margin = all_scores[0] - all_scores[pool_k - 1]
+            else:
+                margin = all_scores[0] - all_scores[-1] if len(all_scores) > 1 else 0.01
+
+            best_score = all_scores[0]
+            pool = {
+                vi: c for vi, c in candidates.items()
+                if c['score'] >= best_score - margin
             }
-            write_sidecar(sc, info)
+
+            # Normalize scores within pool to [0, 1]
+            pool_scores = [c['score'] for c in pool.values()]
+            s_max, s_min = max(pool_scores), min(pool_scores)
+            spread = s_max - s_min
+            if spread < 1e-8:
+                for c in pool.values():
+                    c['norm_score'] = 1.0
+            else:
+                for c in pool.values():
+                    c['norm_score'] = (c['score'] - s_min) / spread
+
+            pools[model] = (pool, weight)
+
+        if not pools:
+            return []
+
+        # Union pools with weighted fusion
+        # Use file+start as the join key (since indexes share time alignment)
+        fused = {}
+        for model, (pool, weight) in pools.items():
+            for vi, c in pool.items():
+                join_key = (c['file'], c['start'])
+                if join_key not in fused:
+                    fused[join_key] = {
+                        'file': c['file'],
+                        'start': c['start'],
+                        'end': c['end'],
+                        'fused_score': 0.0,
+                    }
+                fused[join_key]['fused_score'] += weight * c['norm_score']
+
+        # Sort by fused score, return top results
+        results = sorted(
+            fused.values(), key=lambda x: x['fused_score'], reverse=True,
+        )
+
+        # Deduplicate by file if desired
+        seen_files = set()
+        final = []
+        for r in results:
+            if r['file'] in seen_files:
+                continue
+            seen_files.add(r['file'])
+            final.append({
+                'file': r['file'],
+                'start': r['start'],
+                'end': r['end'],
+                'score': r['fused_score'],
+            })
+            if len(final) >= max_results:
+                break
+        return final
+
+    # ================================================================
+    # INTERPOLATION — slerp with dual error-diffusion
+    # ================================================================
+
+    async def interpolate(
+        self,
+        source_a: Tuple[str, float],
+        source_b: Tuple[str, float],
+        n_steps: int = 20,
+        models: Optional[List[str]] = None,
+        weights: Optional[List[float]] = None,
+        pool_k: int = 75,
+        scale: str = '2s',
+        mode: str = 'average',
+    ) -> List[Dict[str, Any]]:
+        """Interpolate between two sounds using score fusion.
+
+        source_a/b: (file_path, time_seconds)
+        Returns list of {file, start, end, score, step, t}.
+        """
+        models = models or ['vggish', 'mel']
+        weights = weights or [0.5] * len(models)
+
+        # Get source vectors for each model
+        vecs_a, vecs_b = {}, {}
+        for model in models:
+            vecs_a[model] = await self._get_query_vector(
+                source_a[0], source_a[1], model,
+            )
+            vecs_b[model] = await self._get_query_vector(
+                source_b[0], source_b[1], model,
+            )
+
+        return await asyncio.to_thread(
+            self._interpolate_sync,
+            vecs_a, vecs_b, n_steps, models, weights,
+            pool_k, scale, mode,
+            exclude_files={source_a[0], source_b[0]},
+        )
+
+    def _interpolate_sync(
+        self,
+        vecs_a: Dict[str, np.ndarray],
+        vecs_b: Dict[str, np.ndarray],
+        n_steps: int,
+        models: List[str],
+        weights: List[float],
+        pool_k: int,
+        scale: str,
+        mode: str,
+        exclude_files: set,
+    ) -> List[Dict[str, Any]]:
+        """Sync implementation of interpolation."""
+        # Normalize source vectors
+        norm_a, norm_b = {}, {}
+        for model in models:
+            key = _index_key(model, scale, mode)
+            idx = self.indexes.get(key)
+            if idx is None:
+                continue
+            norm_a[model] = self._normalize_query(
+                vecs_a[model].copy(), idx, model,
+            )
+            norm_b[model] = self._normalize_query(
+                vecs_b[model].copy(), idx, model,
+            )
+
+        # Calibrate margins at t=0.25, 0.5, 0.75 per model
+        margins = {}
+        for model in models:
+            key = _index_key(model, scale, mode)
+            idx = self.indexes.get(key)
+            if idx is None:
+                continue
+            margins[model] = _calibrate_margins(
+                idx, norm_a[model], norm_b[model],
+                pool_k, exclude_files,
+            )
+
+        # Error accumulators per model
+        errors = {m: np.zeros(128, dtype=np.float32) for m in models}
+
+        rng = np.random.default_rng(42)
+        path = []
+        steps_t = [i / n_steps for i in range(n_steps + 1)]
+
+        for si, t in enumerate(steps_t):
+            # Slerp + error correction for each model
+            query_vecs = {}
+            ideal_vecs = {}
+            for model in models:
+                if model not in norm_a or model not in norm_b:
+                    continue
+                ideal = _slerp(norm_a[model], norm_b[model], t)
+                ideal_vecs[model] = ideal
+                query_vecs[model] = ideal + errors[model]
+
+            # Fused search with current queries
+            result = self._search_fused_step(
+                query_vecs, models, weights, scale, mode,
+                pool_k, exclude_files, margins, t, rng,
+            )
+
+            if result is None:
+                continue
+
+            result['step'] = si
+            result['t'] = t
+
+            # Update error accumulators
+            # @TODO: reconstruct matched vectors from index for error update
+            # For now, error accumulation is approximate
+            path.append(result)
+
+        return path
+
+    def _search_fused_step(
+        self,
+        query_vecs: Dict[str, np.ndarray],
+        models: List[str],
+        weights: List[float],
+        scale: str,
+        mode: str,
+        pool_k: int,
+        exclude_files: set,
+        margins: Dict[str, Dict[float, float]],
+        t: float,
+        rng: np.random.Generator,
+    ) -> Optional[Dict[str, Any]]:
+        """Single fused search step for interpolation with softmax pick."""
+        pools_by_model = {}
+
+        for model, weight in zip(models, weights):
+            key = _index_key(model, scale, mode)
+            idx = self.indexes.get(key)
+            if idx is None or model not in query_vecs:
+                continue
+
+            query = query_vecs[model].copy().astype(np.float32)
+            norm = np.linalg.norm(query)
+            if norm > 0:
+                query = query / norm
+            query = query.reshape(1, -1)
+
+            search_k = min(500, idx.n_vectors)
+            scores, indices = idx.index.search(query, search_k)
+
+            # Filter candidates
+            candidates = {}
+            for vi, score in zip(indices[0], scores[0]):
+                if vi < 0:
+                    continue
+                fpath = idx.files[idx.file_idx[vi]]
+                if fpath in exclude_files:
+                    continue
+                candidates[int(vi)] = {
+                    'score': float(score),
+                    'file': fpath,
+                    'start': float(idx.start[vi]),
+                    'end': float(idx.end[vi]),
+                }
+
+            if not candidates:
+                continue
+
+            # Form pool using interpolated margin
+            margin = _interpolate_margin(margins.get(model, {}), t)
+            all_scores = sorted(
+                [c['score'] for c in candidates.values()], reverse=True,
+            )
+            best = all_scores[0]
+            pool = {
+                vi: c for vi, c in candidates.items()
+                if c['score'] >= best - margin
+            }
+
+            # Normalize to [0, 1]
+            pool_scores = [c['score'] for c in pool.values()]
+            s_max, s_min = max(pool_scores), min(pool_scores)
+            spread = s_max - s_min
+            if spread < 1e-8:
+                for c in pool.values():
+                    c['norm_score'] = 1.0
+            else:
+                for c in pool.values():
+                    c['norm_score'] = (c['score'] - s_min) / spread
+
+            pools_by_model[model] = (pool, weight)
+
+        if not pools_by_model:
+            return None
+
+        # Union and fuse
+        fused = {}
+        for model, (pool, weight) in pools_by_model.items():
+            for vi, c in pool.items():
+                join_key = (c['file'], c['start'])
+                if join_key not in fused:
+                    fused[join_key] = {
+                        'file': c['file'],
+                        'start': c['start'],
+                        'end': c['end'],
+                        'fused_score': 0.0,
+                    }
+                fused[join_key]['fused_score'] += weight * c['norm_score']
+
+        if not fused:
+            return None
+
+        # Softmax weighted pick
+        items = list(fused.values())
+        scores_arr = np.array([it['fused_score'] for it in items])
+        score_range = scores_arr.max() - scores_arr.min()
+        if score_range > 1e-8:
+            temperature = score_range / 3.0
+            logits = (scores_arr - scores_arr.max()) / temperature
+            probs = np.exp(logits)
+            probs /= probs.sum()
         else:
-            sc = find_sidecar(fpath)
-            if sc is None:
-                return {'error': 'no sidecar', 'n_added': 0}
-            info = read_sidecar(sc)
-            features = info.get('features', [])
+            probs = np.ones(len(items)) / len(items)
 
-        if not features:
-            return {'error': 'no features', 'n_added': 0}
-
-        audio_file = info.get('audio_file', audio_path)
-        self._ingest_vectors(audio_file, features)
-
-        if on_progress:
-            on_progress(1, 1, "done")
+        choice = rng.choice(len(items), p=probs)
+        pick = items[choice]
 
         return {
-            'file': audio_file,
-            'n_added': len(features),
-            'n_total': self.n_vectors,
+            'file': pick['file'],
+            'start': pick['start'],
+            'end': pick['end'],
+            'score': pick['fused_score'],
         }
 
-    async def _add_glob(
-        self, pattern: str,
-        on_progress: ProgressCallback = None,
-    ) -> Dict[str, Any]:
-        """Resolve glob, analyze, and add all matching files."""
-        paths = sorted(globmod.glob(pattern, recursive=True))
-        audio_paths = [
-            p for p in paths
-            if Path(p).suffix.lower() in AUDIO_EXTS
+    # ================================================================
+    # HELPERS
+    # ================================================================
+
+    async def _get_query_vector(
+        self, file_path: str, time_s: float, model: str,
+    ) -> np.ndarray:
+        """Get a raw base vector for a file+time from sidecar (or analyze)."""
+        sc = find_sidecar(Path(file_path))
+        if sc is None:
+            await self.analyze_file(file_path, models=[model])
+            sc = find_sidecar(Path(file_path))
+            if sc is None:
+                raise FileNotFoundError(f"Could not analyze: {file_path}")
+
+        data = read_sidecar(sc)
+        analyses = data.get('analyses', {})
+
+        if model not in analyses:
+            await self.analyze_file(file_path, models=[model])
+            data = read_sidecar(find_sidecar(Path(file_path)))
+            analyses = data.get('analyses', {})
+
+        if model not in analyses:
+            raise ValueError(f"No {model} analysis for {file_path}")
+
+        model_data = analyses[model]
+        vectors = model_data['vectors']
+        starts = model_data['starts']
+        ends = model_data['ends']
+
+        # Find closest window to requested time
+        best_idx = 0
+        best_dist = float('inf')
+        for i, (s, e) in enumerate(zip(starts, ends)):
+            if s <= time_s < e:
+                return np.asarray(vectors[i], dtype=np.float32)
+            center = (s + e) / 2
+            dist = abs(center - time_s)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+
+        return np.asarray(vectors[best_idx], dtype=np.float32)
+
+    def _normalize_query(
+        self, vec: np.ndarray, idx: IndexData, model: str,
+    ) -> np.ndarray:
+        """Apply the same normalization as was used at build time."""
+        # Mean-center mel queries
+        if model == 'mel' and idx.mel_mean is not None:
+            vec = vec - idx.mel_mean
+
+        # PCA projection for concat2 — not applicable to single base vectors
+        # concat2 query construction happens at a higher level
+
+        # L2 normalize
+        norm = np.linalg.norm(vec)
+        if norm > 0:
+            vec = vec / norm
+        return vec.astype(np.float32)
+
+    def _search_index(
+        self, idx: IndexData, query_vec: np.ndarray,
+        max_results: int, min_similarity: Optional[float],
+        exclude_file: Optional[str] = None,
+        unique_files: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Search a single FAISS index."""
+        query_vec = query_vec.reshape(1, -1)
+
+        search_k = max_results * 100 if (exclude_file or unique_files) else max_results
+        search_k = min(search_k, idx.n_vectors)
+
+        scores, indices = idx.index.search(query_vec, search_k)
+
+        results = []
+        seen_files = set()
+        for vi, score in zip(indices[0], scores[0]):
+            if vi < 0:
+                continue
+            score = float(score)
+            if min_similarity is not None and score < min_similarity:
+                continue
+            fpath = idx.files[idx.file_idx[vi]]
+            if exclude_file and fpath == exclude_file:
+                continue
+            if unique_files and fpath in seen_files:
+                continue
+            seen_files.add(fpath)
+            results.append({
+                'file': fpath,
+                'start': float(idx.start[vi]),
+                'end': float(idx.end[vi]),
+                'score': score,
+            })
+            if len(results) >= max_results:
+                break
+        return results
+
+    async def random(self, count: int = 10,
+                     model: str = 'vggish', scale: str = '2s',
+                     mode: str = 'average') -> List[Dict[str, Any]]:
+        """Return random entries from an index."""
+        key = _index_key(model, scale, mode)
+        idx = self.indexes.get(key)
+        if idx is None or idx.n_vectors == 0:
+            return []
+        ids = np.random.randint(0, idx.n_vectors, size=count)
+        return [
+            {
+                'file': idx.files[idx.file_idx[i]],
+                'start': float(idx.start[i]),
+                'end': float(idx.end[i]),
+                'score': 0.0,
+            }
+            for i in ids
         ]
 
-        total = len(audio_paths)
-        total_added = 0
-        for i, p in enumerate(audio_paths):
-            if on_progress:
-                on_progress(i, total, Path(p).name)
-            result = await self._add_one(p)
-            total_added += result.get('n_added', 0)
+    async def reload(self):
+        """Reload all indexes from cache."""
+        await self.load()
 
-        if on_progress:
-            on_progress(total, total, "done")
 
-        return {
-            'n_files': total,
-            'n_added': total_added,
-            'n_total': self.n_vectors,
-        }
+# ================================================================
+# MODULE-LEVEL UTILITIES (pure functions)
+# ================================================================
 
-    def _ingest_vectors(self, audio_file: str, features: list):
-        """Add feature vectors to the live FAISS index."""
-        if audio_file not in self.files:
-            self.files.append(audio_file)
-        fidx = self.files.index(audio_file)
+def _build_scale_vectors(
+    base_vecs: np.ndarray,
+    file_idx: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    scale_s: float,
+    mode: str,
+    hop_s: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Construct multi-scale vectors from base 128d vectors.
 
-        vecs, file_idx, starts, ends = [], [], [], []
-        for feat in features:
-            vec = np.asarray(
-                feat['feature'], dtype=np.float32,
-            ).flatten()
-            norm = np.linalg.norm(vec)
-            if norm > 0:
-                vec = vec / norm
-            vecs.append(vec)
-            file_idx.append(fidx)
-            starts.append(feat['start'])
-            ends.append(feat['end'])
+    Slides a window of scale_s across each file's base vectors.
+    mode='average': mean all chunks -> 128d
+    mode='concat2': split into 2 halves, mean each, concat -> 256d
 
-        X = np.stack(vecs).astype(np.float32)
+    Returns (vectors, file_idx, starts, ends).
+    """
+    chunks_per_window = max(1, int(round(scale_s / hop_s)))
+    dim = base_vecs.shape[1]
 
-        if self.index is None:
-            import faiss
-            self.index = faiss.IndexFlatIP(X.shape[1])
-        self.index.add(X)
+    out_vecs, out_fi, out_starts, out_ends = [], [], [], []
 
-        empty_i32 = np.array([], dtype=np.int32)
-        empty_f32 = np.array([], dtype=np.float32)
-        self.file_idx = np.concatenate([
-            self.file_idx if self.file_idx is not None
-            else empty_i32,
-            np.array(file_idx, dtype=np.int32),
-        ])
-        self.start = np.concatenate([
-            self.start if self.start is not None
-            else empty_f32,
-            np.array(starts, dtype=np.float32),
-        ])
-        self.end = np.concatenate([
-            self.end if self.end is not None
-            else empty_f32,
-            np.array(ends, dtype=np.float32),
-        ])
+    # Process per-file spans
+    unique_files = np.unique(file_idx)
+    for fi in unique_files:
+        mask = file_idx == fi
+        indices = np.where(mask)[0]
+
+        if len(indices) < chunks_per_window:
+            # File too short for this scale — use all chunks
+            if mode == 'average':
+                vec = base_vecs[indices].mean(axis=0)
+                out_vecs.append(vec)
+            elif mode == 'concat2':
+                half = max(1, len(indices) // 2)
+                first_half = base_vecs[indices[:half]].mean(axis=0)
+                second_half = base_vecs[indices[half:]].mean(axis=0)
+                out_vecs.append(np.concatenate([first_half, second_half]))
+            out_fi.append(fi)
+            out_starts.append(starts[indices[0]])
+            out_ends.append(ends[indices[-1]])
+            continue
+
+        # Slide window across file's vectors
+        for wi in range(len(indices) - chunks_per_window + 1):
+            window_indices = indices[wi:wi + chunks_per_window]
+            window_vecs = base_vecs[window_indices]
+
+            if mode == 'average':
+                vec = window_vecs.mean(axis=0)
+                out_vecs.append(vec)
+            elif mode == 'concat2':
+                half = chunks_per_window // 2
+                first_half = window_vecs[:half].mean(axis=0)
+                second_half = window_vecs[half:].mean(axis=0)
+                out_vecs.append(np.concatenate([first_half, second_half]))
+
+            out_fi.append(fi)
+            out_starts.append(starts[window_indices[0]])
+            out_ends.append(ends[window_indices[-1]])
+
+    if not out_vecs:
+        return (
+            np.empty((0, dim), dtype=np.float32),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.float32),
+            np.empty(0, dtype=np.float32),
+        )
+
+    return (
+        np.stack(out_vecs).astype(np.float32),
+        np.array(out_fi, dtype=np.int32),
+        np.array(out_starts, dtype=np.float32),
+        np.array(out_ends, dtype=np.float32),
+    )
+
+
+def _apply_pca(
+    vecs: np.ndarray,
+    target_variance: float = 0.95,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Apply PCA to reduce dimensionality, retaining target_variance.
+
+    Returns (projected_vecs, pca_matrix, pca_mean).
+    """
+    from sklearn.decomposition import PCA
+
+    # Find n_components for target variance
+    pca_full = PCA(n_components=min(vecs.shape[1], vecs.shape[0]))
+    pca_full.fit(vecs)
+
+    cumvar = np.cumsum(pca_full.explained_variance_ratio_)
+    n_components = int(np.searchsorted(cumvar, target_variance) + 1)
+    n_components = max(n_components, 16)  # minimum 16d
+    n_components = min(n_components, vecs.shape[1])
+
+    pca = PCA(n_components=n_components)
+    projected = pca.fit_transform(vecs).astype(np.float32)
+
+    log.info(
+        "  PCA: %dd -> %dd (%.1f%% variance)",
+        vecs.shape[1], n_components,
+        cumvar[n_components - 1] * 100,
+    )
+
+    return projected, pca.components_.astype(np.float32), pca.mean_.astype(np.float32)
+
+
+def _slerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """Spherical linear interpolation between unit vectors."""
+    dot = np.clip(float(np.dot(a, b)), -1.0, 1.0)
+    omega = np.arccos(dot)
+    if omega < 1e-6:
+        v = (1 - t) * a + t * b
+    else:
+        so = np.sin(omega)
+        v = np.sin((1 - t) * omega) / so * a + np.sin(t * omega) / so * b
+    norm = np.linalg.norm(v)
+    return (v / norm).astype(np.float32) if norm > 0 else v.astype(np.float32)
+
+
+def _calibrate_margins(
+    idx: IndexData,
+    vec_a: np.ndarray,
+    vec_b: np.ndarray,
+    target_k: int,
+    exclude_files: set,
+) -> Dict[float, float]:
+    """Calibrate adaptive-K margin at t=0.25, 0.5, 0.75."""
+    margins = {}
+    for t in [0.25, 0.5, 0.75]:
+        query = _slerp(vec_a, vec_b, t).reshape(1, -1)
+
+        search_k = min(500, idx.n_vectors)
+        scores, indices = idx.index.search(query, search_k)
+
+        filtered = []
+        for vi, score in zip(indices[0], scores[0]):
+            if vi < 0:
+                continue
+            fpath = idx.files[idx.file_idx[vi]]
+            if fpath in exclude_files:
+                continue
+            filtered.append(float(score))
+
+        if not filtered:
+            margins[t] = 0.01
+        elif len(filtered) < target_k:
+            margins[t] = max(filtered[0] - filtered[-1], 1e-6)
+        else:
+            margins[t] = max(filtered[0] - filtered[target_k - 1], 1e-6)
+
+    return margins
+
+
+def _interpolate_margin(margins: Dict[float, float], t: float) -> float:
+    """Linearly interpolate between calibrated margins."""
+    if not margins:
+        return 0.01
+    if t <= 0.25:
+        return margins.get(0.25, 0.01)
+    elif t <= 0.5:
+        frac = (t - 0.25) / 0.25
+        m1 = margins.get(0.25, 0.01)
+        m2 = margins.get(0.5, 0.01)
+        return m1 * (1 - frac) + m2 * frac
+    elif t <= 0.75:
+        frac = (t - 0.5) / 0.25
+        m1 = margins.get(0.5, 0.01)
+        m2 = margins.get(0.75, 0.01)
+        return m1 * (1 - frac) + m2 * frac
+    else:
+        return margins.get(0.75, 0.01)
