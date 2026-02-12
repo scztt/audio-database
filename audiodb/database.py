@@ -131,7 +131,7 @@ class AudioDatabase:
                 )
                 analyzed += 1
             except Exception as e:
-                log.error("Error analyzing %s: %s", fpath, e)
+                log.error("Error analyzing %s: %s: %s", fpath, type(e).__name__, e)
                 errors += 1
 
             # Periodic GC every 500 files
