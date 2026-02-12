@@ -20,6 +20,9 @@ dependencies = [
     "faiss-cpu>=1.13.2",
     "python-osc>=1.9.3",
     "msgpack>=1.1.2",
+    "transformers>=5.1.0",
+    "panns-inference>=0.1.1",
+    "opensmile>=2.6.0",
 ]
 
 [project.scripts]
@@ -27,4 +30,7 @@ audio-db = "audiodb.cli:app"
 
 [tool.pdm]
 distribution = false
+
+[tool.pdm.resolution.overrides]
+resampy = ">=0.4"
 
