@@ -1,6 +1,13 @@
-"""VGGish and MFCC feature extraction with lazy model loading."""
+"""VGGish feature extraction with lazy model loading.
+
+Extracts 128d embeddings using a pre-trained VGGish model.
+Vectors are returned RAW (pre-normalization).
+Normalization happens at database build time.
+"""
 
 import gc
+import hashlib
+import json
 
 import numpy as np
 
@@ -28,6 +35,19 @@ def get_model_and_device():
     return _model, _device
 
 
+def _compute_settings_hash(sample_rate, window, hop):
+    """Hash of all settings that affect output vectors."""
+    settings = {
+        'model': 'vggish',
+        'sample_rate': sample_rate,
+        'window': window,
+        'hop': hop,
+        'postprocess': False,
+    }
+    raw = json.dumps(settings, sort_keys=True).encode('utf-8')
+    return hashlib.md5(raw).hexdigest()
+
+
 def ensure_mono(y: np.ndarray) -> np.ndarray:
     if y.ndim > 1:
         y = np.mean(y, axis=0)
@@ -42,7 +62,29 @@ def pad_to_min_length(y, sr, win_s=0.96):
 
 
 def feature_for_time(features, time):
-    """Return the feature vector for the window containing `time`, or nearest."""
+    """Return the feature vector for the window containing `time`, or nearest.
+
+    Works with both old-style [{start, end, feature}] lists and
+    new-style {vectors, starts, ends} dicts.
+    """
+    # New format: dict with parallel arrays
+    if isinstance(features, dict) and 'vectors' in features:
+        vectors = features['vectors']
+        starts = features['starts']
+        ends = features['ends']
+        best_feat = None
+        best_dist = float('inf')
+        for i, (s, e) in enumerate(zip(starts, ends)):
+            if s <= time < e:
+                return np.asarray(vectors[i], dtype=np.float32).flatten()
+            center = (s + e) / 2
+            dist = abs(center - time)
+            if dist < best_dist:
+                best_feat = np.asarray(vectors[i], dtype=np.float32).flatten()
+                best_dist = dist
+        return best_feat
+
+    # Old format: list of dicts
     best_feat = None
     best_dist = float('inf')
     for f in features:
@@ -57,7 +99,10 @@ def feature_for_time(features, time):
 
 
 def vggish_features(y, sr, win_s, hop_s):
-    """Extract VGGish embeddings: mean-pooled per window, L2-normalized."""
+    """Extract VGGish embeddings: mean-pooled per window.
+
+    Returns raw (pre-normalization) vectors.
+    """
     import torch
     from torchvggish import vggish_input
 
@@ -118,7 +163,7 @@ def vggish_features(y, sr, win_s, hop_s):
     if feats.ndim == 1:
         feats = feats[None, :]
 
-    # Mean-pool VGGish frames per analysis window, then L2-normalize
+    # Mean-pool VGGish frames per analysis window (raw, no normalization)
     results = []
     feat_idx = 0
     for i, (start_t, end_t) in enumerate(times):
@@ -127,9 +172,6 @@ def vggish_features(y, sr, win_s, hop_s):
         feat_idx += n_frames
 
         pooled = window_feats.mean(axis=0)
-        norm = np.linalg.norm(pooled)
-        if norm > 0:
-            pooled = pooled / norm
 
         results.append({
             'start': float(start_t),
@@ -140,7 +182,97 @@ def vggish_features(y, sr, win_s, hop_s):
     return results
 
 
-def mfcc_features(y, sr, win_s, hop_s, num_mfcc):
+def _vggish_features_from_audio(y, sr, window, hop):
+    """Extract VGGish features, handling large files by chunking."""
+    y = pad_to_min_length(y, sr, win_s=window)
+
+    if len(y) < int(window * sr):
+        return []
+
+    if len(y) < 2**26:
+        return vggish_features(y, sr, window, hop)
+    else:
+        result = []
+        start = 0
+        chunk_size = 2**26
+        while start < len(y):
+            end = min(len(y), start + chunk_size)
+            features = vggish_features(y[start:end], sr, window, hop)
+            if features:
+                offset = start / sr
+                features = [
+                    {
+                        'start': f['start'] + offset,
+                        'end': f['end'] + offset,
+                        'feature': f['feature'],
+                    }
+                    for f in features
+                ]
+                result.extend(features)
+            start = end
+        return result
+
+
+def analyze_file(audio_path, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
+    """Analyze an audio file, return dict for sidecar storage.
+
+    Matches the common feature extractor interface.
+    Vectors are raw (pre-normalization).
+
+    Returns:
+        {
+            'settings_hash': str,
+            'sample_rate': int,
+            'window': float,
+            'hop': float,
+            'dim': int,
+            'vectors': list[list[float]],
+            'starts': list[float],
+            'ends': list[float],
+        }
+    """
+    import librosa
+    y, sr = librosa.load(str(audio_path), sr=sample_rate, mono=True)
+
+    features = _vggish_features_from_audio(y, sr, window, hop)
+
+    del y
+    gc.collect()
+
+    return {
+        'settings_hash': _compute_settings_hash(sample_rate, window, hop),
+        'sample_rate': sample_rate,
+        'window': window,
+        'hop': hop,
+        'dim': 128,
+        'vectors': [f['feature'] for f in features],
+        'starts': [f['start'] for f in features],
+        'ends': [f['end'] for f in features],
+    }
+
+
+# --- Legacy interface (used by current database.py) ---
+
+def analyze_audio_file(filepath, settings):
+    """Legacy interface. Returns list of {start, end, feature} dicts."""
+    import librosa
+    y, sr = librosa.load(str(filepath), mono=True)
+
+    win_s = float(settings.get('window_size', 1.0))
+    hop_s = float(settings.get('hop_size', 0.5))
+    feature_type = settings.get('feature_type', 'vggish')
+
+    if feature_type == 'vggish':
+        return _vggish_features_from_audio(y, sr, win_s, hop_s)
+    elif feature_type == 'mfcc':
+        return _mfcc_features(y, sr, win_s, hop_s,
+                              int(settings.get('num_mfcc', 13)))
+    else:
+        raise NotImplementedError(f"Feature type {feature_type} not supported")
+
+
+def _mfcc_features(y, sr, win_s, hop_s, num_mfcc):
+    """Legacy MFCC extraction."""
     import librosa
     n_fft = int(win_s * sr)
     hop_length = int(hop_s * sr)
@@ -161,55 +293,3 @@ def mfcc_features(y, sr, win_s, hop_s, num_mfcc):
             'feature': feature,
         })
     return results
-
-
-def analyze_audio_file_part(y, sr, settings):
-    y = pad_to_min_length(y, sr, win_s=settings.get('window_size', 0.96))
-    win_s = float(settings['window_size'])
-    hop_s = float(settings['hop_size'])
-    feature_type = settings.get('feature_type', 'mfcc')
-    num_mfcc = int(settings.get('num_mfcc', 13))
-    min_samples = int(win_s * sr)
-
-    if len(y) < min_samples:
-        return []
-
-    if feature_type == "vggish":
-        features = vggish_features(y, sr, win_s, hop_s)
-    elif feature_type == "mfcc":
-        features = mfcc_features(y, sr, win_s, hop_s, num_mfcc)
-    else:
-        raise NotImplementedError(f"Feature type {feature_type} not supported")
-
-    del y
-    gc.collect()
-    return features
-
-
-def analyze_audio_file(filepath, settings):
-    """Analyze a single audio file, returning list of feature dicts."""
-    import librosa
-    y, sr = librosa.load(str(filepath), mono=True)
-
-    if len(y) < 2**26:
-        return analyze_audio_file_part(y, sr, settings)
-    else:
-        result = []
-        start = 0
-        chunk_size = 2**26
-        while start < len(y):
-            end = min(len(y), start + chunk_size)
-            features = analyze_audio_file_part(y[start:end], sr, settings)
-            if features:
-                offset = start / sr
-                features = [
-                    {
-                        'start': f['start'] + offset,
-                        'end': f['end'] + offset,
-                        'feature': f['feature'],
-                    }
-                    for f in features
-                ]
-                result.extend(features)
-            start = end
-        return result

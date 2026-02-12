@@ -1,0 +1,21 @@
+"""Feature extractor registry — lazy-import model analyzers by name."""
+
+import importlib
+
+MODELS = {
+    'vggish': 'audiodb.features.vggish',
+    'mel': 'audiodb.features.mel',
+}
+
+
+def get_analyzer(model_name: str):
+    """Lazy-import and return the analyze_file function for a model.
+
+    Returns a callable: analyze_file(audio_path, **kwargs) -> dict
+    """
+    if model_name not in MODELS:
+        raise ValueError(
+            f"Unknown model '{model_name}'. Available: {list(MODELS.keys())}"
+        )
+    module = importlib.import_module(MODELS[model_name])
+    return module.analyze_file
