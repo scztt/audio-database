@@ -8,10 +8,10 @@ Normalization happens at database build time.
 """
 
 import gc
-import hashlib
-import json
 
 import numpy as np
+
+from ..config import model_settings_hash
 
 
 # Default mel spectrogram parameters
@@ -20,19 +20,6 @@ DEFAULT_MEL_HOP = 256
 DEFAULT_N_MELS = 128
 
 
-def _compute_settings_hash(sample_rate, window, hop, n_fft, mel_hop, n_mels):
-    """Hash of all settings that affect output vectors."""
-    settings = {
-        'model': 'mel',
-        'sample_rate': sample_rate,
-        'window': window,
-        'hop': hop,
-        'n_fft': n_fft,
-        'mel_hop': mel_hop,
-        'n_mels': n_mels,
-    }
-    raw = json.dumps(settings, sort_keys=True).encode('utf-8')
-    return hashlib.md5(raw).hexdigest()
 
 
 def mel_features(y, sr, window_s, hop_s,
@@ -101,9 +88,7 @@ def analyze_from_array(y, sr, window=1.0, hop=0.5, sample_rate=16000,
         n_fft=n_fft, mel_hop=mel_hop, n_mels=n_mels,
     )
     return {
-        'settings_hash': _compute_settings_hash(
-            sample_rate, window, hop, n_fft, mel_hop, n_mels,
-        ),
+        'settings_hash': model_settings_hash('mel'),
         'sample_rate': sample_rate,
         'window': window,
         'hop': hop,

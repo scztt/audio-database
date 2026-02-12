@@ -1,8 +1,8 @@
 """Sidecar file I/O — msgpack and JSON support.
 
-Sidecar v2 format:
+Sidecar format (version controlled via SIDECAR_VERSION):
 {
-    "version": 2,
+    "version": SIDECAR_VERSION,
     "file": "foo.wav",
     "file_mtime": 1707000000,
     "analyses": {
@@ -11,11 +11,7 @@ Sidecar v2 format:
     }
 }
 
-v1 format (legacy, auto-upgraded on read):
-{
-    "file_modtime": ..., "settings_hash": ...,
-    "features": [{start, end, feature}, ...], "audio_file": "..."
-}
+Bump SIDECAR_VERSION to force full re-analysis of all files.
 """
 
 import json
@@ -29,6 +25,9 @@ import msgpack
 from .config import AUDIO_EXTS, SIDECAR_EXTS, compute_file_modtime
 
 log = logging.getLogger(__name__)
+
+# Bump this to force full re-analysis of all files.
+SIDECAR_VERSION = 2
 
 
 # --- Path helpers ---
@@ -50,7 +49,7 @@ def find_sidecar(audio_path: Path) -> Optional[Path]:
 # --- Read / Write ---
 
 def read_sidecar(path: Path) -> Dict[str, Any]:
-    """Read a sidecar file, auto-upgrading v1 to v2 format."""
+    """Read a sidecar file. Raises on corrupted or wrong-version data."""
     if path.suffix == '.msgpack':
         with open(path, 'rb') as f:
             data = msgpack.unpack(f, raw=False)
@@ -58,52 +57,18 @@ def read_sidecar(path: Path) -> Dict[str, Any]:
         with open(path, 'r') as f:
             data = json.load(f)
 
-    # Auto-upgrade v1 -> v2
-    if 'version' not in data:
-        data = _upgrade_v1_to_v2(data)
+    if data.get('version') != SIDECAR_VERSION:
+        raise ValueError(
+            f"Sidecar version mismatch: got {data.get('version')}, "
+            f"expected {SIDECAR_VERSION} ({path})"
+        )
 
     return data
 
 
-def _upgrade_v1_to_v2(v1: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert v1 sidecar format to v2."""
-    features = v1.get('features', [])
-
-    # Convert [{start, end, feature}, ...] to parallel arrays
-    vectors = []
-    starts = []
-    ends = []
-    for f in features:
-        if isinstance(f, dict) and 'feature' in f:
-            vectors.append(f['feature'])
-            starts.append(f['start'])
-            ends.append(f['end'])
-
-    analysis = {
-        'settings_hash': v1.get('settings_hash', ''),
-        'sample_rate': 16000,
-        'window': 5.0,  # v1 default was 5s windows
-        'hop': 2.5,     # v1 default was 2.5s hop
-        'dim': len(vectors[0]) if vectors else 128,
-        'vectors': vectors,
-        'starts': starts,
-        'ends': ends,
-    }
-
-    return {
-        'version': 2,
-        'file': v1.get('audio_file', ''),
-        'file_mtime': v1.get('file_modtime', 0),
-        'analyses': {
-            'vggish': analysis,
-        },
-    }
-
-
 def write_sidecar(path: Path, data: Dict[str, Any]):
-    """Write a v2 sidecar file."""
-    if 'version' not in data:
-        data['version'] = 2
+    """Write a sidecar file with current version."""
+    data['version'] = SIDECAR_VERSION
 
     if path.suffix == '.msgpack':
         with open(path, 'wb') as f:
@@ -120,11 +85,16 @@ def update_sidecar(audio_path: Path, model_name: str,
     Creates a new sidecar if none exists. Preserves other models' data.
     """
     sc = find_sidecar(audio_path)
+    data = None
     if sc is not None:
-        data = read_sidecar(sc)
-    else:
+        try:
+            data = read_sidecar(sc)
+        except Exception as e:
+            log.warning("Corrupted sidecar %s, replacing: %s", sc, e)
+            data = None
+    if data is None:
         data = {
-            'version': 2,
+            'version': SIDECAR_VERSION,
             'file': str(audio_path),
             'file_mtime': compute_file_modtime(audio_path),
             'analyses': {},

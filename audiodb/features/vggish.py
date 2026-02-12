@@ -6,10 +6,10 @@ Normalization happens at database build time.
 """
 
 import gc
-import hashlib
-import json
 
 import numpy as np
+
+from ..config import model_settings_hash
 
 # --- Lazy VGGish model ---
 _model = None
@@ -34,18 +34,6 @@ def get_model_and_device():
         _model.to(_device)
     return _model, _device
 
-
-def _compute_settings_hash(sample_rate, window, hop):
-    """Hash of all settings that affect output vectors."""
-    settings = {
-        'model': 'vggish',
-        'sample_rate': sample_rate,
-        'window': window,
-        'hop': hop,
-        'postprocess': False,
-    }
-    raw = json.dumps(settings, sort_keys=True).encode('utf-8')
-    return hashlib.md5(raw).hexdigest()
 
 
 def ensure_mono(y: np.ndarray) -> np.ndarray:
@@ -217,7 +205,7 @@ def analyze_from_array(y, sr, window=1.0, hop=0.5, sample_rate=16000, **kwargs):
     """Analyze pre-loaded audio array. Same return format as analyze_file."""
     features = _vggish_features_from_audio(y, sr, window, hop)
     return {
-        'settings_hash': _compute_settings_hash(sample_rate, window, hop),
+        'settings_hash': model_settings_hash('vggish'),
         'sample_rate': sample_rate,
         'window': window,
         'hop': hop,

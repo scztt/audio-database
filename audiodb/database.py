@@ -18,7 +18,7 @@ from .config import (
     BASE_HOP, MODEL_CONFIGS, TEMPORAL_MODES,
     TIME_SCALE_SECONDS, TIME_SCALES, model_settings_hash,
 )
-from .features import GPU_MODELS, get_analyzer, get_array_analyzer
+from .features import get_array_analyzer
 from .sidecar import (
     all_sidecars, find_audio_files, find_sidecar,
     models_needing_analysis, read_sidecar, update_sidecar,
@@ -100,13 +100,11 @@ class AudioDatabase:
         self, folder: Optional[str] = None,
         models: Optional[List[str]] = None,
         on_progress: ProgressCallback = None,
-        max_concurrent: int = 4,
     ) -> Dict[str, Any]:
         """Analyze all audio files in a folder with all requested models.
 
-        Async pipeline: loads audio once per file, fans out to models.
-        VGGish (GPU) is serialized through a semaphore; Mel (CPU) runs
-        freely in the thread pool. Up to max_concurrent files in flight.
+        Processes files sequentially. VGGish and Mel run in the thread pool
+        for each file, but only one file at a time to avoid memory bloat.
         """
         folder = folder or str(self.sounds_root)
         models = models or list(MODEL_CONFIGS.keys())
@@ -118,42 +116,28 @@ class AudioDatabase:
         skipped = 0
         errors = 0
 
-        # GPU semaphore: only 1 VGGish inference at a time
-        gpu_sem = asyncio.Semaphore(1)
-        # File-level concurrency: overlap load/mel/sidecar IO across files
-        file_sem = asyncio.Semaphore(max_concurrent)
-        # Lock for progress counter updates
-        counter_lock = asyncio.Lock()
-
-        async def _process_one(fpath: Path):
-            nonlocal analyzed, skipped, errors
-
-            needed = models_needing_analysis(fpath, model_hashes)
-            if not needed:
-                async with counter_lock:
-                    skipped += 1
-                return
-
-            try:
-                async with file_sem:
-                    await self._analyze_file_async(
-                        fpath, needed, gpu_sem,
-                    )
-                async with counter_lock:
-                    analyzed += 1
-            except Exception as e:
-                log.error("Error analyzing %s: %s", fpath, e)
-                async with counter_lock:
-                    errors += 1
-
-        # Process all files concurrently (bounded by file_sem)
-        tasks = []
         for i, fpath in enumerate(paths):
             if on_progress:
                 on_progress(i, total, fpath.name)
-            tasks.append(asyncio.create_task(_process_one(fpath)))
 
-        await asyncio.gather(*tasks)
+            needed = models_needing_analysis(fpath, model_hashes)
+            if not needed:
+                skipped += 1
+                continue
+
+            try:
+                await asyncio.to_thread(
+                    self._analyze_file_sync, fpath, needed,
+                )
+                analyzed += 1
+            except Exception as e:
+                log.error("Error analyzing %s: %s", fpath, e)
+                errors += 1
+
+            # Periodic GC every 500 files
+            if analyzed > 0 and analyzed % 500 == 0:
+                gc.collect()
+
         gc.collect()
 
         if on_progress:
@@ -167,61 +151,30 @@ class AudioDatabase:
             'models': models,
         }
 
-    async def _analyze_file_async(
-        self, fpath: Path, models: List[str],
-        gpu_sem: asyncio.Semaphore,
-    ):
-        """Analyze one file: load audio once, fan out to models.
+    def _analyze_file_sync(self, fpath: Path, models: List[str]):
+        """Analyze a single file with the given models.
 
-        GPU models (VGGish) acquire gpu_sem; CPU models (Mel) run
-        freely in the thread pool.
+        Loads audio once, runs each model sequentially, writes sidecar.
+        Runs in a thread via asyncio.to_thread from analyze().
         """
         import librosa
 
-        # Load audio once (CPU, in thread pool)
+        # Load audio once
         sample_rate = MODEL_CONFIGS[models[0]]['sample_rate']
-        y, sr = await asyncio.to_thread(
-            librosa.load, str(fpath), sr=sample_rate, mono=True,
-        )
+        y, sr = librosa.load(str(fpath), sr=sample_rate, mono=True)
 
-        # Run each model — GPU models serialized, CPU models parallel
-        async def _run_model(model_name: str):
+        for model_name in models:
             config = MODEL_CONFIGS[model_name]
             analyzer = get_array_analyzer(model_name)
             extra = {k: v for k, v in config.items()
                      if k not in ('window', 'hop', 'sample_rate')}
 
-            if model_name in GPU_MODELS:
-                async with gpu_sem:
-                    result = await asyncio.to_thread(
-                        analyzer, y, sr,
-                        window=config['window'], hop=config['hop'],
-                        sample_rate=config['sample_rate'], **extra,
-                    )
-            else:
-                result = await asyncio.to_thread(
-                    analyzer, y, sr,
-                    window=config['window'], hop=config['hop'],
-                    sample_rate=config['sample_rate'], **extra,
-                )
-
-            await asyncio.to_thread(update_sidecar, fpath, model_name, result)
-
-        await asyncio.gather(*[_run_model(m) for m in models])
-
-    def _analyze_file_sync(self, fpath: Path, models: List[str]):
-        """Analyze a single file with the given models (sync fallback)."""
-        for model_name in models:
-            config = MODEL_CONFIGS[model_name]
-            analyzer = get_analyzer(model_name)
-
             result = analyzer(
-                str(fpath),
+                y, sr,
                 window=config['window'],
                 hop=config['hop'],
                 sample_rate=config['sample_rate'],
-                **{k: v for k, v in config.items()
-                   if k not in ('window', 'hop', 'sample_rate')},
+                **extra,
             )
             update_sidecar(fpath, model_name, result)
 
@@ -236,8 +189,7 @@ class AudioDatabase:
 
         needed = models_needing_analysis(fpath, model_hashes)
         if needed:
-            gpu_sem = asyncio.Semaphore(1)
-            await self._analyze_file_async(fpath, needed, gpu_sem)
+            await asyncio.to_thread(self._analyze_file_sync, fpath, needed)
 
         sc = find_sidecar(fpath)
         if sc is None:
