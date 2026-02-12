@@ -387,6 +387,18 @@ Migration steps:
 
 ---
 
+## Appendix: Key Reference Implementations
+
+All experiment code lives on the `experiment/multiscale-fx` branch in `_EXPERIMENTS/`.
+These are the scripts to reference when implementing the final system:
+
+| Script | Use as reference for | Key functions |
+|--------|---------------------|---------------|
+| **`experiment_score_fusion_interp.py`** | Fused search + interpolation (the final algorithm) | `search_fused_pool()`, `calibrate_multi_point()`, `run_fusion_interp()`, `build_fusion_data()` |
+| **`experiment_combined_interp.py`** | Mel analysis code to extract, VGGish+Mel vector alignment | `analyze_mel()`, `build_combined_data()`, `slerp()`, `search_pool_weighted()` |
+| **`experiment_multiscale_report.py`** | Multi-scale index building from base vectors | Smoothing, concat, PCA, multi-scale FAISS construction |
+| **`experiment_multiscale_pca.py`** | PCA compression for concat modes | PCA training, projection, variance analysis |
+
 ## Appendix: Experiment Index
 
 | Script | What it tested | Key finding |

@@ -30,3 +30,5 @@ pdm.lock
 .idea/
 .vscode/
 *.swp
+
+_EXPERIMENTS/
