@@ -12,7 +12,7 @@ import soundfile as sf
 from pathlib import Path
 
 SOUNDS_ROOT = "/Volumes/chrys-rescue/_final/_sounds/"
-SR = 22050
+SR = 44100
 OUTPUT = Path("test_cepwipe_output")
 OUTPUT.mkdir(exist_ok=True)
 
@@ -23,21 +23,38 @@ FILE_B = SOUNDS_ROOT + "noise/autechre.flac"
 # Test pairs — fresh set for taper sweep
 PAIRS_TEST = [
     # Cheerful pop ↔ dark/heavy
-    (SOUNDS_ROOT + "Beach Boys - Kokomo.flac", 60.0,
-     SOUNDS_ROOT + "DieSlow.wav", 30.0,
-     "kokomo_dieslow"),
+    (
+        SOUNDS_ROOT + "Beach Boys - Kokomo.flac",
+        60.0,
+        SOUNDS_ROOT + "DieSlow.wav",
+        30.0,
+        "kokomo_dieslow",
+    ),
     # A cappella vocal ↔ ghostly/haunted vocal
-    (SOUNDS_ROOT + "Kevin Blechdom sings Song To The Siren Multi-track A Cappella-13224473.mp3", 30.0,
-     SOUNDS_ROOT + "angelvox/haunt.wav", 30.0,
-     "blechdom_haunt"),
+    (
+        SOUNDS_ROOT
+        + "Kevin Blechdom sings Song To The Siren Multi-track A Cappella-13224473.mp3",
+        30.0,
+        SOUNDS_ROOT + "angelvox/haunt.wav",
+        30.0,
+        "blechdom_haunt",
+    ),
     # Atmospheric ↔ German pop vocal
-    (SOUNDS_ROOT + "Pale Star.wav", 60.0,
-     SOUNDS_ROOT + "Herz an Herz.wav", 60.0,
-     "palestar_herz"),
+    (
+        SOUNDS_ROOT + "Pale Star.wav",
+        60.0,
+        SOUNDS_ROOT + "Herz an Herz.wav",
+        60.0,
+        "palestar_herz",
+    ),
     # Metallic percussion ↔ bass solo
-    (SOUNDS_ROOT + "bowls/rattle.flac", 10.0,
-     SOUNDS_ROOT + "vanhalen/BassSolo.flac", 60.0,
-     "rattle_bass"),
+    (
+        SOUNDS_ROOT + "bowls/rattle.flac",
+        10.0,
+        SOUNDS_ROOT + "vanhalen/BassSolo.flac",
+        60.0,
+        "rattle_bass",
+    ),
 ]
 
 
@@ -47,6 +64,7 @@ def load_clip(path, offset_s, dur_s, sr=SR):
 
 
 # ---------- Current (buggy) implementation ----------
+
 
 def cepwipe_original(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
     """Original implementation — for comparison."""
@@ -88,6 +106,7 @@ def cepwipe_original(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
 
 
 # ---------- Fixed implementation ----------
+
 
 def cepwipe_fixed(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
     """Fixed cepstral wipe.
@@ -131,10 +150,8 @@ def cepwipe_fixed(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
         b_logmag_frame = B_logmag[:, t_idx]
 
         # Mirror to full spectrum for real-valued cepstrum
-        a_full_logmag = np.concatenate([a_logmag_frame,
-                                         a_logmag_frame[-2:0:-1]])
-        b_full_logmag = np.concatenate([b_logmag_frame,
-                                         b_logmag_frame[-2:0:-1]])
+        a_full_logmag = np.concatenate([a_logmag_frame, a_logmag_frame[-2:0:-1]])
+        b_full_logmag = np.concatenate([b_logmag_frame, b_logmag_frame[-2:0:-1]])
 
         # Real cepstrum: IFFT of log|X| (result is real-valued for real signals)
         a_ceps = np.fft.ifft(a_full_logmag).real
@@ -185,6 +202,7 @@ def cepwipe_fixed(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
 
 # ---------- Even simpler: magnitude-only cepstral wipe ----------
 
+
 def cepwipe_magonly(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
     """Cepstral wipe on magnitude only, phase from whichever signal dominates.
 
@@ -212,10 +230,8 @@ def cepwipe_magonly(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
         t = t_idx / max(n_time - 1, 1)
 
         # Real cepstrum of log-magnitudes
-        a_full = np.concatenate([A_logmag[:, t_idx],
-                                  A_logmag[-2:0:-1, t_idx]])
-        b_full = np.concatenate([B_logmag[:, t_idx],
-                                  B_logmag[-2:0:-1, t_idx]])
+        a_full = np.concatenate([A_logmag[:, t_idx], A_logmag[-2:0:-1, t_idx]])
+        b_full = np.concatenate([B_logmag[:, t_idx], B_logmag[-2:0:-1, t_idx]])
 
         a_ceps = np.fft.ifft(a_full).real
         b_ceps = np.fft.ifft(b_full).real
@@ -253,6 +269,7 @@ def cepwipe_magonly(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
 
 
 # ---------- Energy-conserving cepstral wipe ----------
+
 
 def cepwipe_energycon(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
     """Cepstral wipe with energy conservation.
@@ -329,7 +346,7 @@ def cepwipe_energycon(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
         a_energy = np.sum(A_mag[:, t_idx] ** 2)
         b_energy = np.sum(B_mag[:, t_idx] ** 2)
         target_energy = (1.0 - t) * a_energy + t * b_energy
-        merged_energy = np.sum(merged_mag ** 2)
+        merged_energy = np.sum(merged_mag**2)
 
         if merged_energy > eps:
             scale = np.sqrt(target_energy / merged_energy)
@@ -345,6 +362,7 @@ def cepwipe_energycon(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
 
 
 # ---------- Parameterized energy-conserving cepstral wipe ----------
+
 
 def _build_cep_mask(n_ceps, half, boundary_f, taper=4):
     """Build a symmetric cepstral mask with anti-aliased (float) boundary.
@@ -370,15 +388,25 @@ def _build_cep_mask(n_ceps, half, boundary_f, taper=4):
 
     # Assemble full symmetric mask
     mask = np.zeros(n_ceps, dtype=np.float64)
-    mask[:half + 1] = half_mask
+    mask[: half + 1] = half_mask
     # Mirror: cepstrum bin k <-> bin N-k for k=1..half-1
-    mask[half + 1:] = half_mask[half - 1:0:-1]
+    mask[half + 1 :] = half_mask[half - 1 : 0 : -1]
     return mask
 
 
-def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
-                 direction='down', curve_power=1.0, curve_type='ease_in',
-                 taper=4, phase_mode='linear', merge='blend'):
+def cepwipe_core(
+    a_audio,
+    b_audio,
+    sr,
+    n_fft=2048,
+    hop_length=512,
+    direction="down",
+    curve_power=1.0,
+    curve_type="ease_in",
+    taper=4,
+    phase_mode="linear",
+    merge="blend",
+):
     """Core cepstral wipe with direction, curve, taper, and phase control.
 
     direction:
@@ -399,13 +427,13 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
            blend zone in quefrency domain = smoother spectral transitions.
 
     phase_mode:
-      'steered'  — per-bin magnitude-aware steering. Quiet bins race ahead to
-                   B's phase (inaudible), loud bins follow slowly (coherent).
-                   Reduces mid-transition phaseyness while maintaining endpoints.
-      'matched'  — complex crossfade weighted by cepstral mask ratio. Phase
-                   tracks magnitude uniformly (same scalar for all bins).
+      'matched'  — (default best) complex crossfade weighted by cepstral mask
+                   ratio. Phase tracks magnitude uniformly (same scalar for all
+                   bins). Complex crossfade implicitly does magnitude-weighted
+                   phase selection — loud bins dominate naturally.
       'natural'  — complex crossfade with linear t. Phase-magnitude mismatch
                    with non-linear curves (phase cut at transition endpoints).
+      'magdist'  — per-bin alpha from magnitude distance to A vs B.
       'perfreq'  — per-frequency: weight A/B phase by log-mag distance.
       'adaptive' — per-frame scalar: phase tracks mean of cepstral mask.
       'linear'   — phase = (1-t)*A + t*B on unwrapped phase.
@@ -465,59 +493,60 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
         half = n_ceps // 2
 
         # Apply curve mapping
-        if curve_type == 'ease_out':
+        if curve_type == "ease_out":
             # 1-(1-t)^p: fast through high quefrency, lingers on low (dominant)
             t_curved = 1.0 - (1.0 - t) ** curve_power
         else:
             # t^p: lingers on high quefrency, rushes through low (old behavior)
-            t_curved = t ** curve_power
+            t_curved = t**curve_power
 
         # Float boundary for anti-aliased crossover (no integer stepping)
         # Wipe DOWN: boundary goes half→0. A keeps low quefrency (envelope).
         # Wipe UP: we invert the mask, so boundary must go 0→half instead.
-        if direction == 'down':
+        if direction == "down":
             boundary_f = half * (1.0 - t_curved)
         else:
             boundary_f = half * t_curved
 
         mask = _build_cep_mask(n_ceps, half, boundary_f, taper=taper)
 
-        if direction == 'up':
+        if direction == "up":
             # Invert: A keeps HIGH quefrency (fine structure), B provides LOW
             mask = 1.0 - mask
 
-        if merge == 'blend':
+        if merge == "blend":
             merged_ceps = mask * a_ceps + (1.0 - mask) * b_ceps
         else:
             # All non-blend modes: uniform (1-t)/t crossfade, no wipe
             a_term = (1.0 - t) * a_ceps
             b_term = t * b_ceps
-            if merge == 'max':
+            if merge == "max":
                 merged_ceps = np.where(np.abs(a_term) >= np.abs(b_term), a_term, b_term)
-            elif merge == 'softmax':
+            elif merge == "softmax":
                 k = 4.0
                 abs_a = np.abs(a_term) ** k + eps
                 abs_b = np.abs(b_term) ** k + eps
                 w = abs_a / (abs_a + abs_b)
                 merged_ceps = w * a_term + (1.0 - w) * b_term
-            elif merge == 'rms':
+            elif merge == "rms":
                 s = np.sign(a_term + b_term + eps)
-                merged_ceps = s * np.sqrt(a_term ** 2 + b_term ** 2)
-            elif merge == 'min':
+                merged_ceps = s * np.sqrt(a_term**2 + b_term**2)
+            elif merge == "min":
                 # Spectral intersection: keep only shared features.
                 # Can't pre-weight by (1-t)/t — min would always pick the
                 # vanishing term near endpoints → near-zero cepstrum → noise.
                 # Instead: compute intersection of raw cepstra, then crossfade
                 # A → intersection → B as t goes 0 → 0.5 → 1.
-                intersection = np.where(np.abs(a_ceps) <= np.abs(b_ceps),
-                                        a_ceps, b_ceps)
+                intersection = np.where(
+                    np.abs(a_ceps) <= np.abs(b_ceps), a_ceps, b_ceps
+                )
                 if t <= 0.5:
                     t2 = t * 2.0
                     merged_ceps = (1.0 - t2) * a_ceps + t2 * intersection
                 else:
                     t2 = (t - 0.5) * 2.0
                     merged_ceps = (1.0 - t2) * intersection + t2 * b_ceps
-            elif merge == 'multiply':
+            elif merge == "multiply":
                 # Geometric mean: both must be present for signal to pass.
                 # Same endpoint problem as min — sqrt(|(1-t)*t * a*b|) vanishes
                 # at both ends. Fix: compute geomean of raw cepstra, crossfade
@@ -539,47 +568,50 @@ def cepwipe_core(a_audio, b_audio, sr, n_fft=2048, hop_length=512,
         a_energy = np.sum(A_mag[:, t_idx] ** 2)
         b_energy = np.sum(B_mag[:, t_idx] ** 2)
         target_energy = (1.0 - t) * a_energy + t * b_energy
-        merged_energy = np.sum(merged_mag ** 2)
+        merged_energy = np.sum(merged_mag**2)
 
         if merged_energy > eps:
             scale = np.sqrt(target_energy / merged_energy)
             merged_mag = merged_mag * scale
 
         # --- Phase blending ---
-        if phase_mode == 'steered':
-            # Magnitude-aware phase steering: quiet bins race ahead to B's
-            # phase (inaudible change), loud bins follow slowly (stay coherent).
-            # a_frac = global cepstral blend ratio (how much A is in the magnitude)
-            a_frac = np.mean(mask[:half + 1])
-            # Per-bin relative magnitude: 0 = quiet, 1 = loudest in frame
-            rel_mag = merged_mag / (np.max(merged_mag) + eps)
-            # Softness prevents division-by-zero; higher = less aggressive steering
-            softness = 0.1
-            # Per-bin A fraction: loud bins stay closer to a_frac (slow),
-            # quiet bins get pushed toward 0 (more B phase, faster convergence)
-            per_bin_a = a_frac ** (1.0 / (rel_mag + softness))
-            # Complex crossfade with per-bin weighting
-            weighted = per_bin_a * A[:, t_idx] + (1.0 - per_bin_a) * B[:, t_idx]
-            phase = np.angle(weighted)
-        elif phase_mode == 'matched':
+        if phase_mode == "matched":
             # Complex crossfade weighted by cepstral mask ratio (not linear t).
-            a_frac = np.mean(mask[:half + 1])
+            a_frac = np.mean(mask[: half + 1])
             weighted = a_frac * A[:, t_idx] + (1.0 - a_frac) * B[:, t_idx]
             phase = np.angle(weighted)
-        elif phase_mode == 'natural':
+        elif phase_mode == "natural":
             # Complex crossfade with linear t — phase-magnitude mismatch with curves
             weighted = (1.0 - t) * A[:, t_idx] + t * B[:, t_idx]
             phase = np.angle(weighted)
-        elif phase_mode == 'perfreq':
+        elif phase_mode == "magdist":
+            # Per-bin phase from magnitude distance: where does the merged
+            # magnitude sit between A and B?  Use that ratio directly as
+            # the complex-crossfade weight.  Guarantees perfect phase match
+            # at wipe endpoints (merged==A → pure A phase, etc.).
+            mag_a = A_mag[:, t_idx]
+            mag_b = B_mag[:, t_idx]
+            denom = mag_a - mag_b
+            alpha = np.where(
+                np.abs(denom) > eps,
+                np.clip((merged_mag - mag_b) / (denom + eps), 0.0, 1.0),
+                0.5,
+            )
+            weighted = alpha * A[:, t_idx] + (1.0 - alpha) * B[:, t_idx]
+            phase = np.angle(weighted)
+        elif phase_mode == "perfreq":
             d_a = np.abs(merged_logmag - A_logmag[:, t_idx])
             d_b = np.abs(merged_logmag - B_logmag[:, t_idx])
             temp = 2.0
             w_a = np.exp(-d_a / temp)
             w_b = np.exp(-d_b / temp)
             phase_alpha = w_a / (w_a + w_b + eps)
-            phase = phase_alpha * A_phase[:, t_idx] + (1.0 - phase_alpha) * B_phase[:, t_idx]
-        elif phase_mode == 'adaptive':
-            a_frac = np.mean(mask[:half + 1])
+            phase = (
+                phase_alpha * A_phase[:, t_idx]
+                + (1.0 - phase_alpha) * B_phase[:, t_idx]
+            )
+        elif phase_mode == "adaptive":
+            a_frac = np.mean(mask[: half + 1])
             phase = a_frac * A_phase[:, t_idx] + (1.0 - a_frac) * B_phase[:, t_idx]
         else:
             phase = (1.0 - t) * A_phase[:, t_idx] + t * B_phase[:, t_idx]
@@ -599,56 +631,143 @@ _HOP = 256
 _TAPER = 64
 _CURVE = 3.0
 
-def cepwipe_down(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+
+def cepwipe_down(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode="matched"):
     """Cepstral wipe DOWN — A's envelope lingers, B's fine structure arrives first."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode)
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=taper,
+        phase_mode=phase_mode,
+    )
 
-def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+
+def cepwipe_up(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode="matched"):
     """Cepstral wipe UP — B's envelope arrives first, A's fine structure lingers."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='up', curve_type='ease_in', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode)
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="up",
+        curve_type="ease_in",
+        curve_power=_CURVE,
+        taper=taper,
+        phase_mode=phase_mode,
+    )
 
-def cepwipe_down_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+
+def cepwipe_down_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode="matched"):
     """Cepstral wipe DOWN with MAX merge — features persist, never cancel."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode, merge='max')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=taper,
+        phase_mode=phase_mode,
+        merge="max",
+    )
 
-def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode='matched'):
+
+def cepwipe_up_max(a, b, sr, n_fft=_FFT, taper=_TAPER, phase_mode="matched"):
     """Cepstral wipe UP with MAX merge — features persist, never cancel."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='up', curve_type='ease_in', curve_power=_CURVE,
-                        taper=taper, phase_mode=phase_mode, merge='max')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="up",
+        curve_type="ease_in",
+        curve_power=_CURVE,
+        taper=taper,
+        phase_mode=phase_mode,
+        merge="max",
+    )
 
-def cepblend_softmax(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+
+def cepblend_softmax(a, b, sr, n_fft=_FFT, phase_mode="matched"):
     """Cepstral blend with softmax — smooth dominant-feature selection."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=_TAPER, phase_mode=phase_mode, merge='softmax')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=_TAPER,
+        phase_mode=phase_mode,
+        merge="softmax",
+    )
 
-def cepblend_rms(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+
+def cepblend_rms(a, b, sr, n_fft=_FFT, phase_mode="matched"):
     """Cepstral blend with RMS — additive, both signals always contribute."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=_TAPER, phase_mode=phase_mode, merge='rms')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=_TAPER,
+        phase_mode=phase_mode,
+        merge="rms",
+    )
 
-def cepblend_min(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+
+def cepblend_min(a, b, sr, n_fft=_FFT, phase_mode="matched"):
     """Cepstral blend with MIN — spectral intersection, only shared features."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=_TAPER, phase_mode=phase_mode, merge='min')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=_TAPER,
+        phase_mode=phase_mode,
+        merge="min",
+    )
 
-def cepblend_multiply(a, b, sr, n_fft=_FFT, phase_mode='matched'):
+
+def cepblend_multiply(a, b, sr, n_fft=_FFT, phase_mode="matched"):
     """Cepstral blend with multiply — spectral gate, geometric mean."""
-    return cepwipe_core(a, b, sr, n_fft=n_fft, hop_length=n_fft // 4,
-                        direction='down', curve_type='ease_out', curve_power=_CURVE,
-                        taper=_TAPER, phase_mode=phase_mode, merge='multiply')
+    return cepwipe_core(
+        a,
+        b,
+        sr,
+        n_fft=n_fft,
+        hop_length=n_fft // 4,
+        direction="down",
+        curve_type="ease_out",
+        curve_power=_CURVE,
+        taper=_TAPER,
+        phase_mode=phase_mode,
+        merge="multiply",
+    )
 
 
 # ---------- Per-bin energy-capped cepstral wipe ----------
+
 
 def cepwipe_capped(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
     """Cepstral wipe with per-bin magnitude capping.
@@ -727,6 +846,7 @@ def cepwipe_capped(a_audio, b_audio, sr, n_fft=2048, hop_length=512):
 
 # ---------- Tests ----------
 
+
 def test_roundtrip():
     """Verify that using all-A cepstrum reconstructs A."""
     print("=== Round-trip test ===")
@@ -780,7 +900,7 @@ def test_numerical_issues():
     eps = 1e-10
     half = n_fft // 2
 
-    issues = {'nan': 0, 'inf': 0, 'large_mag': 0, 'silent': 0}
+    issues = {"nan": 0, "inf": 0, "large_mag": 0, "silent": 0}
     n_time = min(A.shape[1], B.shape[1])
 
     for t_idx in range(n_time):
@@ -808,23 +928,25 @@ def test_numerical_issues():
         full_spectrum = np.exp(recon_logspec)
 
         if np.any(np.isnan(full_spectrum)):
-            issues['nan'] += 1
+            issues["nan"] += 1
         if np.any(np.isinf(full_spectrum)):
-            issues['inf'] += 1
+            issues["inf"] += 1
 
         max_mag = np.max(np.abs(full_spectrum[:n_freq]))
         if max_mag > 1e6:
-            issues['large_mag'] += 1
+            issues["large_mag"] += 1
         if max_mag < 1e-6:
-            issues['silent'] += 1
+            issues["silent"] += 1
 
         # The real problem: exp() of real part can explode
         max_real = np.max(recon_logspec.real)
         min_real = np.min(recon_logspec.real)
         if t_idx % 10 == 0:
-            print(f"  t={t:.2f} cutoff={cutoff:4d} "
-                  f"log_real=[{min_real:.1f}, {max_real:.1f}] "
-                  f"max_mag={max_mag:.2e}")
+            print(
+                f"  t={t:.2f} cutoff={cutoff:4d} "
+                f"log_real=[{min_real:.1f}, {max_real:.1f}] "
+                f"max_mag={max_mag:.2e}"
+            )
 
     print(f"\n  Issues across {n_time} frames:")
     print(f"    NaN frames: {issues['nan']}")
@@ -839,21 +961,22 @@ def _hann_crossfade(a, b, sr):
     t = np.linspace(0, 1, n, dtype=np.float32)
     return a[:n] * (1 - t) + b[:n] * t
 
+
 METHODS = {
-    'hann':             _hann_crossfade,
-    'cepwipe_down':     lambda a, b, sr: cepwipe_down(a, b, sr),
-    'cepwipe_up':       lambda a, b, sr: cepwipe_up(a, b, sr),
-    'cepblend_max':     lambda a, b, sr: cepwipe_down_max(a, b, sr),
-    'cepblend_softmax': lambda a, b, sr: cepblend_softmax(a, b, sr),
-    'cepblend_rms':     lambda a, b, sr: cepblend_rms(a, b, sr),
-    'cepblend_min':     lambda a, b, sr: cepblend_min(a, b, sr),
-    'cepblend_multiply': lambda a, b, sr: cepblend_multiply(a, b, sr),
+    "hann": _hann_crossfade,
+    "cepwipe_down": lambda a, b, sr: cepwipe_down(a, b, sr),
+    "cepwipe_up": lambda a, b, sr: cepwipe_up(a, b, sr),
+    "cepblend_max": lambda a, b, sr: cepwipe_down_max(a, b, sr),
+    "cepblend_softmax": lambda a, b, sr: cepblend_softmax(a, b, sr),
+    "cepblend_rms": lambda a, b, sr: cepblend_rms(a, b, sr),
+    "cepblend_min": lambda a, b, sr: cepblend_min(a, b, sr),
+    "cepblend_multiply": lambda a, b, sr: cepblend_multiply(a, b, sr),
 }
 
 
-LEAD_S = 2.0   # seconds of clean A before transition
+LEAD_S = 2.0  # seconds of clean A before transition
 TRAIL_S = 2.0  # seconds of clean B after transition
-TRANS_S = 10.0 # transition duration
+TRANS_S = 10.0  # transition duration
 
 
 def render_all_pairs():
@@ -875,23 +998,27 @@ def render_all_pairs():
         trans_n = int(TRANS_S * SR)
 
         # Carve out the pieces
-        a_lead = a_full[:lead_n]                           # 2s clean A
-        a_trans = a_full[lead_n:lead_n + trans_n]          # 10s A for transition
-        b_trans = b_full[:trans_n]                          # 10s B for transition
-        b_trail = b_full[trans_n:trans_n + trail_n]        # 2s clean B
+        a_lead = a_full[:lead_n]  # 2s clean A
+        a_trans = a_full[lead_n : lead_n + trans_n]  # 10s A for transition
+        b_trans = b_full[:trans_n]  # 10s B for transition
+        b_trail = b_full[trans_n : trans_n + trail_n]  # 2s clean B
 
         # Truncate transition to shorter of the two
         n = min(len(a_trans), len(b_trans))
         a_trans = a_trans[:n]
         b_trans = b_trans[:n]
 
-        print(f"  lead={len(a_lead)/SR:.1f}s  trans={n/SR:.1f}s  trail={len(b_trail)/SR:.1f}s")
+        print(
+            f"  lead={len(a_lead)/SR:.1f}s  trans={n/SR:.1f}s  trail={len(b_trail)/SR:.1f}s"
+        )
 
         # Save full input refs
-        sf.write(str(OUTPUT / f"{name}_input_A.wav"),
-                 np.concatenate([a_lead, a_trans]), SR)
-        sf.write(str(OUTPUT / f"{name}_input_B.wav"),
-                 np.concatenate([b_trans, b_trail]), SR)
+        sf.write(
+            str(OUTPUT / f"{name}_input_A.wav"), np.concatenate([a_lead, a_trans]), SR
+        )
+        sf.write(
+            str(OUTPUT / f"{name}_input_B.wav"), np.concatenate([b_trans, b_trail]), SR
+        )
 
         for method_name, fn in METHODS.items():
             try:
@@ -907,17 +1034,23 @@ def render_all_pairs():
                 # Transition → trail splice
                 splice_end = blended[-xf_n:] * (1 - xf) + b_trail[:xf_n] * xf
 
-                out = np.concatenate([
-                    a_lead[:-xf_n], splice_start,
-                    blended[xf_n:-xf_n],
-                    splice_end, b_trail[xf_n:],
-                ])
+                out = np.concatenate(
+                    [
+                        a_lead[:-xf_n],
+                        splice_start,
+                        blended[xf_n:-xf_n],
+                        splice_end,
+                        b_trail[xf_n:],
+                    ]
+                )
 
                 rms = np.sqrt(np.mean(blended**2))
                 peak = np.max(np.abs(blended))
                 fname = f"{name}_{method_name}.wav"
                 sf.write(str(OUTPUT / fname), out, SR)
-                print(f"  {method_name:20s}  RMS={rms:.4f}  peak={peak:.4f}  total={len(out)/SR:.1f}s")
+                print(
+                    f"  {method_name:20s}  RMS={rms:.4f}  peak={peak:.4f}  total={len(out)/SR:.1f}s"
+                )
             except Exception as e:
                 print(f"  {method_name:20s}  ERROR: {e}")
 
