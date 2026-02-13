@@ -1,0 +1,133 @@
+# Tidal Interpolation Config — v6 settings
+# Usage:
+#   python tidal_compose.py tidal_config.yaml          # -> tidal_config_score.yaml
+#   python tidal_render.py tidal_config_score.yaml      # -> WAV
+
+version: 1
+
+sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+seed: 6060
+target_minutes: 30
+
+output:
+  directory: "report_interp_showcase"
+  filename: "showcase_tidal7.wav"
+  sample_rate: 44100
+
+# Database / search settings
+search:
+  scale: "1s"
+  mode: "average"
+  models: ["vggish", "mel"]
+  weights: [0.5, 0.5]
+  pool_k: 80
+  no_repeats: true
+
+# Anchors — recurring "home" sounds that shape the piece
+# Paths are relative to sounds_root
+anchors:
+  search_scale: "6s"
+  similarity_pool_k: 250
+  pool_prob: 0.20
+  repeats_per_anchor: 5
+  scheduling:
+    min_gap: 2
+    ramp_rate: 6.0
+    max_prob: 0.80
+  items:
+    - file: "cello/scelsi.wav"
+      time: 8.0
+    - file: "melodica/1.wav"
+      time: 0.8
+    - file: "bowls/slide.flac"
+      time: 14.7
+    - file: "SystemShock/amb/AMBHOR3.WAV"
+      time: 2.7
+    - file: "SystemShock/amb/CLASSIC.WAV"
+      time: 12.0
+    - file: "AlienIsolation-wav/201863912.ogg.wav"
+      time: 39.7
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 2898.0
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 7246.0
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 11594.0
+
+# Tide oscillator — phase-based cosine. tide=0 is deep/smeared, tide=1 is fast.
+tide:
+  advance: {min: 0.10, max: 0.25}
+
+# Tide-mapped parameters: loglerp(deep, fast, tide) * exp(normal(0, jitter))
+# All values clipped to clip range.
+grain:
+  deep: 15.0
+  fast: 0.2
+  clip: [0.12, 20.0]
+  jitter: 0.1
+
+overlap:
+  deep: 3.0
+  fast: 1.5
+  clip: [1.1, 14.0]
+  jitter: 0.1
+  boost: 1.3                    # global overlap multiplier (1.0 = no boost)
+  extreme:
+    prob: 0.10
+    tide_threshold: 0.3
+    deep: 8.0
+    fast: 4.0
+
+transition_duration:
+  deep: 60.0
+  fast: 3.0
+  clip: [2.0, 80.0]
+  jitter: 0.1
+
+min_steps: 4
+
+# Anchor/pool boost — applied when destination is an anchor or pool entry
+anchor_boost:
+  overlap_min: 8.0
+  grain_mult: 2.0
+
+# FFT / cepstral wipe
+fft:
+  bands:
+    - tide: [0.0, 0.2]
+      sizes: [8192, 16384]
+    - tide: [0.2, 0.4]
+      sizes: [4096, 8192, 16384]
+    - tide: [0.4, 0.6]
+      sizes: [2048, 4096, 8192]
+    - tide: [0.6, 0.8]
+      sizes: [1024, 2048, 4096]
+    - tide: [0.8, 1.0]
+      sizes: [1024, 2048]
+  taper_divisor: 16
+  curve_power: 3.0
+  phase_mode: "magdist"
+
+# Varispeed — per-grain speed multiplier
+# min/max with optional skew (power curve, default 1.0 = uniform)
+speed: {min: 0.8, max: 1.2}
+
+# Two-stream rendering
+streams:
+  mix_levels: [0.7, 0.7]
+  channel_drift: {min: 0.02, max: 0.06}
+  amplitude_center: 0.5
+  amplitude_range: 0.4
+  min_grains_per_stream: 2
+
+# Cross-transition concatenation
+crossfade:
+  fraction: {deep: 0.20, fast: 0.08}
+  max_seconds: {deep: 4.0, fast: 0.5}
+
+# Final mastering
+mastering:
+  per_transition_peak: 0.9
+  final_peak: 0.9
+  fade_in: 3.0
+  fade_out: 3.0
