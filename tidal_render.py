@@ -1,13 +1,16 @@
-"""Tidal render — read a score (YAML), render audio grains with deterministic
-per-section randomness (varispeed, channel assignment), produce WAV.
+"""Tidal render — read a score (YAML), re-query the database for interpolation
+paths, render audio grains with deterministic per-section randomness, produce WAV.
 
-No database needed. Each section's seed guarantees identical output on re-render.
+Each transition's seed controls varispeed and channel assignment, so re-rendering
+the same score produces identical output. The database is needed to resolve
+interpolation paths from source/dest pairs.
 
 Usage:
     python tidal_render.py tidal_config_score.yaml [-o output.wav]
 """
 
 import argparse
+import asyncio
 import time
 from pathlib import Path
 
@@ -15,12 +18,12 @@ import numpy as np
 import soundfile as sf
 import yaml
 
+from audiodb.database import AudioDatabase
 from tidal_engine import (
     load_window,
     loglerp,
     make_blend_fn,
     render_two_streams,
-    spectral_ola,
 )
 
 
@@ -40,37 +43,50 @@ def load_score(path):
     return score
 
 
+def _parse_models(search_cfg):
+    """Extract model names and weights from score's models dict.
+
+    Score format:  models: {vggish: 0.5, mel: 0.5}
+    Returns:       (["vggish", "mel"], [0.5, 0.5])
+    """
+    models_dict = search_cfg["models"]
+    names = list(models_dict.keys())
+    weights = list(models_dict.values())
+    return names, weights
+
+
 # ---------------------------------------------------------------------------
 # Per-transition rendering
 # ---------------------------------------------------------------------------
 
 
-def render_transition(trans, render_cfg):
-    """Render one transition section deterministically from its seed.
+def render_transition(trans, path, render_cfg):
+    """Render one transition deterministically from its seed + path.
 
     Returns audio array or None if too few grains.
     """
+
     sr = render_cfg["sample_rate"]
     root = render_cfg["sounds_root"]
-    speed_cfg = render_cfg.get("speed", {"min": 0.8, "max": 1.2})
+    speed_range = render_cfg.get("speed_range", 0.3)
     stream_cfg = render_cfg.get("streams", {})
-    fft_cfg = render_cfg.get("fft", {})
     mastering = render_cfg.get("mastering", {})
 
-    speed_min = speed_cfg.get("min", 0.8)
-    speed_max = speed_cfg.get("max", 1.2)
-    speed_skew = speed_cfg.get("skew", 1.0)
     min_grains = stream_cfg.get("min_grains_per_stream", 2)
-    mix_a, mix_b = stream_cfg.get("mix_levels", [0.7, 0.7])
-    prob_a = trans["channel_prob_a"]
 
-    grain_start = trans["grain_start"]
-    grain_end = trans["grain_end"]
-    ov_start = trans["overlap_start"]
-    ov_end = trans["overlap_end"]
-    n_fft = trans["n_fft"]
-    taper = trans["taper"]
-    path = trans["path"]
+    gd = trans["grain_duration"]
+    go = trans["grain_overlap"]
+    grain_start = gd["start"]
+    grain_end = gd["end"]
+    ov_start = go["start"]
+    ov_end = go["end"]
+
+    blend = trans["blend"]
+    n_fft = blend["fft_size"]
+    taper = blend["taper"]
+
+    channel = trans.get("channel", {})
+    prob_a = channel.get("prob_a", 0.5)
 
     if not path:
         return None
@@ -84,15 +100,11 @@ def render_transition(trans, render_cfg):
     for i, step in enumerate(path):
         t_local = i / max(len(path) - 1, 1)
 
-        # Slew grain size and overlap
         grain_i = grain_start + (grain_end - grain_start) * t_local
         ov_i = ov_start + (ov_end - ov_start) * t_local
 
-        # Draw speed (deterministic from section seed)
-        if speed_skew != 1.0:
-            speed = speed_min + (speed_max - speed_min) * float(rng.uniform() ** speed_skew)
-        else:
-            speed = float(rng.uniform(speed_min, speed_max))
+        # Draw speed: pow(2, uniform(-range, +range))
+        speed = float(2.0 ** rng.uniform(-speed_range, speed_range))
 
         # Draw stream assignment (deterministic from section seed)
         goes_to_a = rng.uniform() < prob_a
@@ -124,7 +136,7 @@ def render_transition(trans, render_cfg):
     if total_grains < 2:
         return None
 
-    # If one stream got < min_grains, dump everything into the other
+    # If one stream got < min_grains, merge into the other
     if len(segs_a) < min_grains and len(segs_b) >= min_grains:
         segs_b.extend(segs_a)
         ovs_b.extend(ovs_a)
@@ -134,16 +146,17 @@ def render_transition(trans, render_cfg):
         ovs_a.extend(ovs_b)
         segs_b, ovs_b = [], []
 
-    # Build blend functions
-    curve_power = fft_cfg.get("curve_power", 3.0)
-    phase_mode = fft_cfg.get("phase_mode", "magdist")
     fn_up = make_blend_fn("up", n_fft, taper)
     fn_down = make_blend_fn("down", n_fft, taper)
 
-    # Render two streams
     rendered = render_two_streams(
-        segs_a, ovs_a, segs_b, ovs_b,
-        fn_up, fn_down, sr,
+        segs_a,
+        ovs_a,
+        segs_b,
+        ovs_b,
+        fn_up,
+        fn_down,
+        sr,
     )
 
     # Per-transition peak normalize
@@ -156,90 +169,191 @@ def render_transition(trans, render_cfg):
 
 
 # ---------------------------------------------------------------------------
+# Markdown log
+# ---------------------------------------------------------------------------
+
+
+def _fmt_time(seconds):
+    """Format seconds as M:SS."""
+    m = int(seconds) // 60
+    s = int(seconds) % 60
+    return f"{m}:{s:02d}"
+
+
+def _write_log(log_path, log_entries, playback_offsets, root, score):
+    """Write a markdown log with per-section playlists."""
+    meta = score.get("metadata", {})
+    lines = [
+        "# Tidal Render Log",
+        "",
+        f"- **Seed:** {meta.get('master_seed', '?')}",
+        f"- **Transitions:** {len(log_entries)}",
+        f"- **Config:** {meta.get('config_file', '?')}",
+        "",
+    ]
+
+    for idx, (trans_i, tide, dest_type, path, dur_s) in enumerate(log_entries):
+        offset = playback_offsets[idx] if idx < len(playback_offsets) else 0.0
+        pool_tag = " (pool)" if dest_type == "pool" else ""
+
+        lines.append(
+            f"## [{trans_i}] {_fmt_time(offset)}"
+            f" — {dur_s:.1f}s{pool_tag}  tide={tide:.2f}"
+        )
+        lines.append("")
+        lines.append("| time | dur | file | @ |")
+        lines.append("|------|-----|------|---|")
+
+        grain_offset = 0.0
+        for step in path:
+            f = step["file"]
+            # Make relative to root if absolute
+            if f.startswith(root):
+                f = f[len(root) :]
+            start = step["start"]
+            end = step["end"]
+            step_dur = end - start
+            lines.append(
+                f"| {_fmt_time(offset + grain_offset)}"
+                f" | {step_dur:.1f}s"
+                f" | {f}"
+                f" | {start:.1f}s |"
+            )
+            grain_offset += step_dur
+
+        lines.append("")
+
+    with open(log_path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"Wrote log: {log_path}")
+
+
+# ---------------------------------------------------------------------------
 # Full render pipeline
 # ---------------------------------------------------------------------------
 
 
-def render(score, output_override=None):
+async def render(score, output_override=None):
     """Render all transitions from a score, concatenate, write WAV."""
     render_cfg = score["render"]
     sr = render_cfg["sample_rate"]
     mastering = render_cfg.get("mastering", {})
     transitions = score["transitions"]
+    search = render_cfg["search"]
+
+    # Parse models dict -> lists for db calls
+    model_names, model_weights = _parse_models(search)
 
     out_dir = Path(render_cfg.get("output_directory", "."))
     out_dir.mkdir(exist_ok=True)
     out_name = output_override or render_cfg.get("output_filename", "output.wav")
     out_path = out_dir / out_name
 
-    print(f"Rendering {len(transitions)} transitions @ {sr}Hz")
+    # Load database for interpolation queries
+    root = render_cfg["sounds_root"]
+    db = AudioDatabase(root)
+    print("Loading indexes...")
+    t0 = time.perf_counter()
+    await db.load(scales=[search["scale"]], modes=[search["mode"]])
+    print(f"  Loaded in {time.perf_counter() - t0:.1f}s")
+    for key, idx in db.indexes.items():
+        print(
+            f"  {key}: {idx.n_vectors:,} vectors, "
+            f"{idx.dim}d, {len(idx.files):,} files"
+        )
+
+    print(f"\nRendering {len(transitions)} transitions @ {sr}Hz")
     print(f"Output: {out_path}")
     print("=" * 70)
 
     all_audio = []
     all_tides = []
+    log_entries = []  # (trans_index, tide, dest_type, path, dur_s)
     t_start = time.perf_counter()
 
-    for trans in transitions:
-        idx = trans["index"]
-        tide = trans["tide_value"]
-        a_name = Path(trans["source"]["file"]).stem[:25]
-        b_name = Path(trans["destination"]["file"]).stem[:25]
-        dest_type = trans.get("dest_type", "random")
-        tag = ""
-        if dest_type == "anchor":
-            tag = f"  ~[{trans.get('anchor_index', '?')}]"
-        elif dest_type == "pool":
-            tag = "  (pool)"
+    for i, trans in enumerate(transitions):
+        tide = trans["tide"]
+        src = trans["source"]
+        dst = trans["destination"]
+        blend = trans["blend"]
+        a_name = Path(src["file"]).stem[:25]
+        b_name = Path(dst["file"]).stem[:25]
+        dest_type = dst.get("type", "random")
+        tag = "  (pool)" if dest_type == "pool" else ""
 
-        print(f"[{idx:3d}] t={tide:.2f}  {a_name} -> {b_name}{tag}  "
-              f"({len(trans['path'])} steps)", end="", flush=True)
+        # Re-query interpolation path from DB
+        src_file = src["file"] if src["file"].startswith("/") else root + src["file"]
+        dst_file = dst["file"] if dst["file"].startswith("/") else root + dst["file"]
+
+        print(
+            f"[{i:3d}] t={tide:.2f}  " f"{a_name} -> {b_name}{tag}", end="", flush=True
+        )
+
+        try:
+            path = await db.interpolate(
+                source_a=(src_file, src["time"]),
+                source_b=(dst_file, dst["time"]),
+                n_steps=blend["steps"],
+                models=model_names,
+                weights=model_weights,
+                pool_k=search["rerank_k"],
+                scale=search["scale"],
+                mode=search["mode"],
+                no_repeats=search.get("no_repeats", True),
+            )
+        except Exception as e:
+            print(f"  QUERY ERROR: {e} -- skipping")
+            continue
+
+        if not path:
+            print("  -- empty path, skipping")
+            continue
+
+        print(f"  ({len(path)} steps)", end="", flush=True)
 
         t_render = time.perf_counter()
-        rendered = render_transition(trans, render_cfg)
+        rendered = render_transition(trans, path, render_cfg)
         render_time = time.perf_counter() - t_render
 
         if rendered is None or len(rendered) == 0:
-            print(f"  -- skipped (no grains)")
+            print("  -- skipped (no grains)")
             continue
 
         dur_s = len(rendered) / sr
         all_audio.append(rendered)
         all_tides.append(tide)
+        log_entries.append((i, tide, dest_type, path, dur_s))
         print(f"  {render_time:.1f}s  dur={dur_s:.1f}s")
 
     if not all_audio:
         print("No audio rendered!")
         return
 
-    # Concatenate with crossfade params from score
+    # Concatenate with tide-derived crossfades, tracking playback offsets
     print(f"\n{'=' * 70}")
     print(f"Rendered {len(all_audio)} transitions, concatenating...")
 
+    playback_offsets = [0.0]  # start time of each transition in final mix
     final = all_audio[0]
     for i in range(1, len(all_audio)):
         seg = all_audio[i]
-        trans = transitions[i] if i < len(transitions) else {}
-        xfade_cfg = trans.get("crossfade")
+        avg_tide = (all_tides[i - 1] + all_tides[i]) / 2.0
 
-        if xfade_cfg:
-            frac = xfade_cfg["fraction"]
-            max_xfade_s = xfade_cfg["max_seconds"]
-        else:
-            # Fallback: compute from tide values
-            avg_tide = (all_tides[i - 1] + all_tides[i]) / 2.0
-            frac = float(loglerp(0.20, 0.08, avg_tide))
-            max_xfade_s = float(loglerp(4.0, 0.5, avg_tide))
+        # Crossfade derived from tide
+        frac = float(loglerp(0.20, 0.08, avg_tide))
+        max_xfade_s = float(loglerp(4.0, 0.5, avg_tide))
 
         shorter = min(len(final), len(seg))
         xfade_n = min(int(shorter * frac), int(max_xfade_s * sr))
         ov = min(xfade_n, len(final), len(seg) - 1)
 
+        playback_offsets.append((len(final) - ov) / sr)
+
         if ov > 0:
             fade_out = np.linspace(1, 0, ov, dtype=np.float32)
             fade_in = np.linspace(0, 1, ov, dtype=np.float32)
-            xfade_region = final[-ov:] * fade_out + seg[:ov] * fade_in
-            final = np.concatenate([final[:-ov], xfade_region, seg[ov:]])
+            xfade = final[-ov:] * fade_out + seg[:ov] * fade_in
+            final = np.concatenate([final[:-ov], xfade, seg[ov:]])
         else:
             final = np.concatenate([final, seg])
 
@@ -261,8 +375,12 @@ def render(score, output_override=None):
 
     sf.write(str(out_path), final, sr)
     total_time = time.perf_counter() - t_start
-    print(f"\nWrote {out_path}  ({len(final) / sr / 60:.1f} minutes)")
+    print(f"\nWrote {out_path}  " f"({len(final) / sr / 60:.1f} minutes)")
     print(f"Render time: {total_time / 60:.1f} minutes")
+
+    # Write markdown log
+    log_path = out_path.with_suffix(".md")
+    _write_log(log_path, log_entries, playback_offsets, root, score)
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +395,7 @@ def main():
     args = parser.parse_args()
 
     score = load_score(args.score)
-    render(score, output_override=args.output)
+    asyncio.run(render(score, output_override=args.output))
 
 
 if __name__ == "__main__":

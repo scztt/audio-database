@@ -115,7 +115,7 @@ def cepwipe_core(
         if curve_type == "ease_out":
             t_curved = 1.0 - (1.0 - t) ** curve_power
         else:
-            t_curved = t ** curve_power
+            t_curved = t**curve_power
 
         if direction == "down":
             boundary_f = half * (1.0 - t_curved)
@@ -134,7 +134,7 @@ def cepwipe_core(
         a_energy = np.sum(A_mag[:, t_idx] ** 2)
         b_energy = np.sum(B_mag[:, t_idx] ** 2)
         target_energy = (1.0 - t) * a_energy + t * b_energy
-        merged_energy = np.sum(merged_mag ** 2)
+        merged_energy = np.sum(merged_mag**2)
         if merged_energy > eps:
             merged_mag = merged_mag * np.sqrt(target_energy / merged_energy)
 
@@ -209,7 +209,9 @@ def make_blend_fn(direction, n_fft, taper):
 
     def fn(a, b, sr):
         return cepwipe_core(
-            a, b, sr,
+            a,
+            b,
+            sr,
             n_fft=n_fft,
             hop_length=n_fft // 4,
             direction=direction,
@@ -250,6 +252,9 @@ def tide_params(tide, rng, overlap_boost=1.0):
     tide=0 -> deep/smeared, tide=1 -> fast.
     overlap_boost: multiplicative factor on overlap (e.g. 1.3 for 30% more).
     """
+    # @TODO can we redo all jitter parans to be pow(2, +-jitter), so 1 means the range is 0.5 - 1.0?
+    # then, when we calulate, we pick random number in +-jitter, and do value * pow(2, chosen_jitter)
+    # make sure to adjust values in yaml file to reflect the new meaning!
     jitter = lambda: float(np.exp(rng.normal(0, 0.1)))
 
     # Grain: 15s deep, 0.2s fast
@@ -283,22 +288,30 @@ def tide_params(tide, rng, overlap_boost=1.0):
     return grain, overlap, transition, n_fft
 
 
-async def build_similarity_pool(db, anchors, rng, pool_k=50,
-                                 scale="6s", mode="average"):
+async def build_similarity_pool(
+    db, anchors, rng, pool_k=50, scale="6s", mode="average"
+):
     """Search wide from each anchor, build a pool of unique entries."""
     pool = []
     seen_files = set()
 
     for anchor_file, anchor_time in anchors:
         anchor_name = Path(anchor_file).stem[:30]
-        print(f"  Searching from {anchor_name} @ {anchor_time:.0f}s ...",
-              end="", flush=True)
+        print(
+            f"  Searching from {anchor_name} @ {anchor_time:.0f}s ...",
+            end="",
+            flush=True,
+        )
         try:
             results = await db.search(
-                anchor_file, anchor_time,
-                model="vggish", scale=scale, mode=mode,
+                anchor_file,
+                anchor_time,
+                model="vggish",
+                scale=scale,
+                mode=mode,
                 max_results=pool_k,
-                unique_files=True, exclude_file=False,
+                unique_files=True,
+                exclude_file=False,
             )
             added = 0
             for r in results:
@@ -319,8 +332,9 @@ async def build_similarity_pool(db, anchors, rng, pool_k=50,
 # ---------------------------------------------------------------------------
 
 
-def render_two_streams(segments_a, overlaps_a, segments_b, overlaps_b,
-                       fn_up, fn_down, sr=44100):
+def render_two_streams(
+    segments_a, overlaps_a, segments_b, overlaps_b, fn_up, fn_down, sr=44100
+):
     """Render two independent OLA streams and mix them."""
     rendered_a = spectral_ola(segments_a, overlaps_a, fn_up, fn_down, sr)
     rendered_b = spectral_ola(segments_b, overlaps_b, fn_up, fn_down, sr)
@@ -334,8 +348,8 @@ def render_two_streams(segments_a, overlaps_a, segments_b, overlaps_b,
     max_len = max(len(rendered_a), len(rendered_b))
     a_padded = np.zeros(max_len, dtype=np.float32)
     b_padded = np.zeros(max_len, dtype=np.float32)
-    a_padded[:len(rendered_a)] = rendered_a
-    b_padded[:len(rendered_b)] = rendered_b
+    a_padded[: len(rendered_a)] = rendered_a
+    b_padded[: len(rendered_b)] = rendered_b
 
     return 0.7 * a_padded + 0.7 * b_padded
 
@@ -365,31 +379,42 @@ async def run_tidal(cfg):
     await db.load(scales=[cfg["SCALE"], cfg["ANCHOR_SCALE"]], modes=[cfg["MODE"]])
     print(f"  Loaded in {time.perf_counter() - t0:.1f}s")
     for key, idx in db.indexes.items():
-        print(f"  {key}: {idx.n_vectors:,} vectors, {idx.dim}d, {len(idx.files):,} files")
+        print(
+            f"  {key}: {idx.n_vectors:,} vectors, {idx.dim}d, {len(idx.files):,} files"
+        )
 
     # Build similarity pool
-    print(f"\nBuilding similarity pool from {len(cfg['MUSIC_ANCHORS'])} anchors ({cfg['ANCHOR_SCALE']} index):")
+    print(
+        f"\nBuilding similarity pool from {len(cfg['MUSIC_ANCHORS'])} anchors ({cfg['ANCHOR_SCALE']} index):"
+    )
     similarity_pool = await build_similarity_pool(
-        db, cfg["MUSIC_ANCHORS"], rng,
+        db,
+        cfg["MUSIC_ANCHORS"],
+        rng,
         pool_k=cfg["SIMILARITY_POOL_K"],
-        scale=cfg["ANCHOR_SCALE"], mode=cfg["MODE"],
+        scale=cfg["ANCHOR_SCALE"],
+        mode=cfg["MODE"],
     )
     print(f"  Total pool: {len(similarity_pool)} unique entries")
 
     # Anchor entries
     anchors = []
     for anchor_file, anchor_time in cfg["MUSIC_ANCHORS"]:
-        anchors.append({
-            "file": anchor_file,
-            "start": max(0.0, anchor_time - 0.5),
-            "end": anchor_time + 0.5,
-        })
+        anchors.append(
+            {
+                "file": anchor_file,
+                "start": max(0.0, anchor_time - 0.5),
+                "end": anchor_time + 0.5,
+            }
+        )
 
     anchor_queue = list(range(len(anchors))) * 5
     rng.shuffle(anchor_queue)
     transitions_since_anchor = 0
 
-    print(f"\nAnchors ({len(anchors)}, each ~5x, {cfg['ANCHOR_OVERLAP_MIN']}x layering):")
+    print(
+        f"\nAnchors ({len(anchors)}, each ~5x, {cfg['ANCHOR_OVERLAP_MIN']}x layering):"
+    )
     for i, a in enumerate(anchors):
         print(f"  [{i}] {Path(a['file']).stem[:50]}  @ {a['start']:.1f}s")
 
@@ -410,8 +435,10 @@ async def run_tidal(cfg):
     overlap_boost = cfg["OVERLAP_BOOST"]
 
     print(f"\nTarget: {cfg['TARGET_MINUTES']} min ({target_s:.0f}s)")
-    print(f"TIDAL v5: 2-stream, varispeed ±{int((speed_hi-1)*100)}%, "
-          f"overlap x{overlap_boost:.1f}, pool {cfg['POOL_PROB']:.0%}")
+    print(
+        f"TIDAL v5: 2-stream, varispeed ±{int((speed_hi-1)*100)}%, "
+        f"overlap x{overlap_boost:.1f}, pool {cfg['POOL_PROB']:.0%}"
+    )
     print("=" * 70)
 
     while total_rendered_s < target_s:
@@ -432,7 +459,11 @@ async def run_tidal(cfg):
             if rng.uniform() < prob:
                 dest_type = "anchor"
 
-        if dest_type == "random" and similarity_pool and rng.uniform() < cfg["POOL_PROB"]:
+        if (
+            dest_type == "random"
+            and similarity_pool
+            and rng.uniform() < cfg["POOL_PROB"]
+        ):
             dest_type = "pool"
 
         # Parameter slewing: generate START and END params for this transition
@@ -572,8 +603,13 @@ async def run_tidal(cfg):
         fn_up = make_blend_fn("up", n_fft, taper)
         fn_down = make_blend_fn("down", n_fft, taper)
         rendered = render_two_streams(
-            segs_a, ovs_a, segs_b, ovs_b,
-            fn_up, fn_down, sr,
+            segs_a,
+            ovs_a,
+            segs_b,
+            ovs_b,
+            fn_up,
+            fn_down,
+            sr,
         )
         render_time = time.perf_counter() - t_render
 

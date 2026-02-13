@@ -1,12 +1,17 @@
-# Tidal Interpolation Config — v6 settings
+# Tidal Interpolation Config
 # Usage:
 #   python tidal_compose.py tidal_config.yaml          # -> tidal_config_score.yaml
 #   python tidal_render.py tidal_config_score.yaml      # -> WAV
 
 version: 1
 
+# Root directory containing all sound files. All paths below are relative to this.
 sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+
+# Master RNG seed. Changing this produces a completely different piece.
 seed: 6060
+
+# Approximate target length of the final piece.
 target_minutes: 30
 
 output:
@@ -14,33 +19,46 @@ output:
   filename: "showcase_tidal7.wav"
   sample_rate: 44100
 
-# Database / search settings
+# ---------------------------------------------------------------------------
+# Database search
+# ---------------------------------------------------------------------------
+# Controls how the FAISS similarity index finds matching sounds.
 search:
+  # Time scale for index lookup. "1s" = fine detail, "6s" = broad context.
   scale: "1s"
+  # Temporal pooling mode. "average" = mean-pool features across the window.
   mode: "average"
-  models: ["vggish", "mel"]
-  weights: [0.5, 0.5]
-  pool_k: 80
+  # Feature models and their fusion weights (weights are normalized internally).
+  # Each key is a model name, value is its weight in the fused score.
+  models:
+    vggish: 0.5
+    mel: 0.5
+  # Per-model candidate pool for fused re-ranking. Each model returns this many
+  # results, then scores are fused and re-ranked. Higher = broader but slower.
+  rerank_k: 180
+  # Prevent the same file from appearing in consecutive interpolation steps.
   no_repeats: true
 
-# Anchors — recurring "home" sounds that shape the piece
-# Paths are relative to sounds_root
+# ---------------------------------------------------------------------------
+# Anchors — recurring "home" sounds
+# ---------------------------------------------------------------------------
+# Anchors define the sonic identity of the piece. At compose time, a
+# "similarity pool" is built by searching for sounds near each anchor.
+# Each transition then either draws from this pool or picks a random sound.
+# To get exact anchor hits (no neighbors), set pool_size to 1.
 anchors:
+  # Scale for anchor similarity search (larger = more forgiving matches).
   search_scale: "6s"
-  similarity_pool_k: 250
-  pool_prob: 0.20
-  repeats_per_anchor: 5
-  scheduling:
-    min_gap: 2
-    ramp_rate: 6.0
-    max_prob: 0.80
+  # How many similar sounds to fetch per anchor for the pool.
+  pool_size: 450
+  # Probability that a transition draws from the pool instead of random.
+  probability: 0.20
+  # Anchor sounds. Paths are relative to sounds_root.
   items:
     - file: "cello/scelsi.wav"
       time: 8.0
     - file: "melodica/1.wav"
       time: 0.8
-    - file: "bowls/slide.flac"
-      time: 14.7
     - file: "SystemShock/amb/AMBHOR3.WAV"
       time: 2.7
     - file: "SystemShock/amb/CLASSIC.WAV"
@@ -48,51 +66,78 @@ anchors:
     - file: "AlienIsolation-wav/201863912.ogg.wav"
       time: 39.7
     - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
-      time: 2898.0
+      time: 898.0
     - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
-      time: 7246.0
+      time: 3246.0
     - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
-      time: 11594.0
+      time: 6594.0
 
-# Tide oscillator — phase-based cosine. tide=0 is deep/smeared, tide=1 is fast.
+# ---------------------------------------------------------------------------
+# Tide oscillator
+# ---------------------------------------------------------------------------
+# The tide is a cosine wave: tide = (1 - cos(phase * 2pi)) / 2
+# It cycles between 0.0 (deep/slow/smeared) and 1.0 (fast/crisp/choppy).
+# Each transition advances the phase by a random amount drawn from [min, max].
+# Optional 'mid' sets the median of the distribution (biases toward slow or fast cycling).
+# mid = (min+max)/2 is uniform (default). mid closer to min = more slow cycling.
+# Smaller advance = slower cycling between deep and fast moods.
 tide:
-  advance: {min: 0.10, max: 0.25}
+  advance: { min: 0.10, max: 0.25 }
 
-# Tide-mapped parameters: loglerp(deep, fast, tide) * exp(normal(0, jitter))
-# All values clipped to clip range.
-grain:
-  deep: 15.0
+# ---------------------------------------------------------------------------
+# Tide-mapped grain parameters
+# ---------------------------------------------------------------------------
+# These use loglerp(deep, fast, tide) * pow(2, uniform(-jitter, +jitter)).
+# deep = value when tide is 0, fast = value when tide is 1.
+# clip = hard limits. jitter = randomization in octaves (0.15 ≈ ±10%).
+
+# Grain duration in seconds. Deep = long smeared grains, fast = short choppy.
+grain_duration:
+  deep: 5.0
   fast: 0.2
   clip: [0.12, 20.0]
-  jitter: 0.1
+  jitter: 0.4
 
-overlap:
-  deep: 3.0
-  fast: 1.5
+# Grain overlap factor. 2x = 50% overlap, 4x = 75%, etc. Higher = denser.
+grain_overlap:
+  deep: 6.0
+  fast: 0.5
   clip: [1.1, 14.0]
-  jitter: 0.1
-  boost: 1.3                    # global overlap multiplier (1.0 = no boost)
+  jitter: 0.15
+  boost: 1.3 # global multiplier applied after loglerp
+  # Rare heavy-overlap events for extra smearing at low tide.
   extreme:
-    prob: 0.10
+    prob: 0.10 # chance per transition (only when tide < threshold)
     tide_threshold: 0.3
     deep: 8.0
     fast: 4.0
 
-transition_duration:
-  deep: 60.0
-  fast: 3.0
+# How long each transition lasts in seconds.
+section_duration:
+  deep: 25.0
+  fast: 4.0
   clip: [2.0, 80.0]
-  jitter: 0.1
+  jitter: 0.4
 
+# Floor on interpolation steps per transition.
 min_steps: 4
 
-# Anchor/pool boost — applied when destination is an anchor or pool entry
-anchor_boost:
-  overlap_min: 8.0
-  grain_mult: 2.0
+# ---------------------------------------------------------------------------
+# Pool boost
+# ---------------------------------------------------------------------------
+# When the destination is a pool entry, these overrides make the transition
+# denser (more overlap, longer grains) so it "settles in" near an anchor.
+pool_boost:
+  overlap_min: 8.0 # floor on overlap factor
+  grain_mult: 2.0 # grain duration multiplier
 
-# FFT / cepstral wipe
-fft:
+# ---------------------------------------------------------------------------
+# Spectral blend (cepstral wipe)
+# ---------------------------------------------------------------------------
+# Cross-fades overlapping grains in the frequency domain via cepstral wipe.
+# Larger FFT = smoother/more tonal blend, smaller = more textural.
+blend:
+  # FFT size chosen by tide band. One size picked at random per transition.
   bands:
     - tide: [0.0, 0.2]
       sizes: [8192, 16384]
@@ -104,30 +149,35 @@ fft:
       sizes: [1024, 2048, 4096]
     - tide: [0.8, 1.0]
       sizes: [1024, 2048]
-  taper_divisor: 16
-  curve_power: 3.0
-  phase_mode: "magdist"
+  taper_divisor: 16 # taper = fft_size / this. Smooths blend window edges.
+  curve_power: 3.0 # blend curve exponent. Higher = sharper crossfade.
+  phase_mode: "magdist" # phase follows whichever signal has more energy.
 
-# Varispeed — per-grain speed multiplier
-# min/max with optional skew (power curve, default 1.0 = uniform)
-speed: {min: 0.8, max: 1.2}
+# ---------------------------------------------------------------------------
+# Varispeed
+# ---------------------------------------------------------------------------
+# Per-grain speed jitter in octaves. 0.3 = ±0.3 octaves ≈ 0.81x..1.23x.
+# Actual speed = pow(2, uniform(-range, +range)).
+# 0 = no pitch shift, 1 = ±1 octave (0.5x..2x).
+speed_range: 0.3
 
-# Two-stream rendering
+# ---------------------------------------------------------------------------
+# Two-stream stereo
+# ---------------------------------------------------------------------------
+# Each grain is randomly assigned to stream A (left-ish) or B (right-ish).
+# A slow oscillator drifts the A/B balance over time.
 streams:
-  mix_levels: [0.7, 0.7]
-  channel_drift: {min: 0.02, max: 0.06}
-  amplitude_center: 0.5
-  amplitude_range: 0.4
+  mix_levels: [0.7, 0.7] # gain per stream [A, B]. < 1.0 leaves headroom.
+  # Phase advance for the stereo drift oscillator (same mechanism as tide).
+  channel_drift: { min: 0.02, max: 0.06 }
+  # If one stream gets fewer than this, merge both into one stream.
   min_grains_per_stream: 2
 
-# Cross-transition concatenation
-crossfade:
-  fraction: {deep: 0.20, fast: 0.08}
-  max_seconds: {deep: 4.0, fast: 0.5}
-
-# Final mastering
+# ---------------------------------------------------------------------------
+# Mastering
+# ---------------------------------------------------------------------------
 mastering:
-  per_transition_peak: 0.9
-  final_peak: 0.9
-  fade_in: 3.0
-  fade_out: 3.0
+  per_transition_peak: 0.9 # peak-normalize each transition before concatenation
+  final_peak: 0.9 # peak-normalize the final mix
+  fade_in: 3.0 # seconds
+  fade_out: 3.0 # seconds
