@@ -20,7 +20,6 @@ import yaml
 from audiodb.database import AudioDatabase
 from tidal_engine import (
     load_window,
-    loglerp,
     make_blend_fn,
     spectral_ola,
 )
@@ -498,7 +497,7 @@ async def render(score, output_override=None):
     print("=" * 70)
 
     all_audio = []
-    all_tides = []
+    all_boundary = []  # grain params at section edges for OLA joins
     log_entries = []
     t_start = time.perf_counter()
 
@@ -570,7 +569,7 @@ async def render(score, output_override=None):
 
         dur_s = len(rendered) / sr
         all_audio.append(rendered)
-        all_tides.append(tide)
+        all_boundary.append({"first": grains[0], "last": grains[-1]})
         log_entries.append({
             "section_index": i,
             "tide": tide,
@@ -588,36 +587,53 @@ async def render(score, output_override=None):
         print("No audio rendered!")
         return
 
-    # Concatenate with crossfades
+    # Concatenate with cepstral wipe at section boundaries
+    # Overlap derived from grain parameters — same mechanism as within-section OLA
     print(f"\n{'=' * 70}")
-    print(f"Rendered {len(all_audio)} sections, concatenating...")
+    print(f"Rendered {len(all_audio)} sections, concatenating with cepstral wipe...")
+
+    blend_cfg = render_cfg.get("blend", {})
+    curve_power = blend_cfg.get("curve_power", 3.0)
+    phase_mode = blend_cfg.get("phase_mode", "magdist")
 
     playback_offsets = [0.0]
     final = all_audio[0]
     for i in range(1, len(all_audio)):
         seg = all_audio[i]
-        # Tide-derived crossfade (remap tide from [-1,1] to [0,1] for loglerp)
-        t1 = (all_tides[i - 1] + 1.0) / 2.0
-        t2 = (all_tides[i] + 1.0) / 2.0
-        avg_t = (t1 + t2) / 2.0
 
-        frac = float(loglerp(0.20, 0.08, avg_t))
-        max_xfade_s = float(loglerp(4.0, 0.5, avg_t))
+        # Overlap from grain params at the boundary
+        last_g = all_boundary[i - 1]["last"]
+        first_g = all_boundary[i]["first"]
 
-        shorter = min(len(final), len(seg))
-        xfade_n = min(int(shorter * frac), int(max_xfade_s * sr))
-        ov = min(xfade_n, len(final), len(seg) - 1)
+        # grain_step * (overlap_factor - 1) = how much consecutive grains overlap
+        ov_last = last_g["grain_step"] * max(0, last_g["overlap_factor"] - 1.0)
+        ov_first = first_g["grain_step"] * max(0, first_g["overlap_factor"] - 1.0)
+        overlap_s = (ov_last + ov_first) / 2.0
 
-        playback_offsets.append((len(final) - ov) / sr)
+        ov_n = int(overlap_s * sr)
+        ov_n = min(ov_n, len(final) - 1, len(seg) - 1)
 
-        if ov > 0:
-            fade_out = np.linspace(1, 0, ov, dtype=np.float32)
-            fade_in = np.linspace(0, 1, ov, dtype=np.float32)
-            if final.ndim == 2:
-                fade_out = fade_out[:, np.newaxis]
-                fade_in = fade_in[:, np.newaxis]
-            xfade = final[-ov:] * fade_out + seg[:ov] * fade_in
-            final = np.concatenate([final[:-ov], xfade, seg[ov:]])
+        playback_offsets.append((len(final) - ov_n) / sr)
+
+        if ov_n > 0:
+            # Use cepstral wipe — same blend as within-section grain overlaps
+            fft_size = max(last_g["fft_size"], first_g["fft_size"])
+            taper = max(last_g["taper"], first_g["taper"])
+
+            if ov_n >= fft_size * 2:
+                direction = "down" if (i % 2 == 1) else "up"
+                fn = make_blend_fn(direction, fft_size, taper, curve_power, phase_mode)
+                blended = fn(final[-ov_n:], seg[:ov_n], sr)
+            else:
+                # Too short for cepstral wipe — linear fallback
+                fade_out = np.linspace(1, 0, ov_n, dtype=np.float32)
+                fade_in = np.linspace(0, 1, ov_n, dtype=np.float32)
+                if final.ndim == 2:
+                    fade_out = fade_out[:, np.newaxis]
+                    fade_in = fade_in[:, np.newaxis]
+                blended = final[-ov_n:] * fade_out + seg[:ov_n] * fade_in
+
+            final = np.concatenate([final[:-ov_n], blended, seg[ov_n:]])
         else:
             final = np.concatenate([final, seg])
 

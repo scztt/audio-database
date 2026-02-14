@@ -39,11 +39,16 @@ def load_window(filepath, center_s, window_s=4.0, sr=44100, speed=1.0, stereo=Fa
         y, _ = librosa.load(
             filepath, sr=sr, offset=start_s, duration=duration, mono=False
         )
-        # y: (channels, samples) or (samples,) if mono source
+        # Conform to stereo (2, samples):
+        #   mono (samples,)        → duplicate to both channels
+        #   mono (1, samples)      → duplicate to both channels
+        #   multichannel (>2, N)   → take first two channels
         if y.ndim == 1:
-            y = np.stack([y, y])  # mono → stereo
+            y = np.stack([y, y])
+        elif y.shape[0] == 1:
+            y = np.concatenate([y, y], axis=0)
         elif y.shape[0] > 2:
-            y = y[:2]  # keep first 2 channels
+            y = y[:2]
 
         if abs(speed - 1.0) > 0.01 and y.shape[1] > 1:
             new_len = max(1, int(y.shape[1] / speed))
