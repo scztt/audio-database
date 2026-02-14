@@ -19,10 +19,13 @@ from audiodb.database import AudioDatabase
 # ---------------------------------------------------------------------------
 
 
-def load_window(filepath, center_s, window_s=4.0, sr=44100, speed=1.0):
+def load_window(filepath, center_s, window_s=4.0, sr=44100, speed=1.0, stereo=False):
     """Load a window of audio, optionally with varispeed (±20% etc).
 
     speed > 1 = faster/shorter/higher pitch, speed < 1 = slower/longer/lower.
+
+    If stereo=True, returns (samples, 2) array.  Mono files are duplicated
+    to both channels.  If stereo=False, returns 1-D mono array (legacy).
     """
     half = window_s / 2.0
     start_s = max(0.0, center_s - half)
@@ -31,18 +34,42 @@ def load_window(filepath, center_s, window_s=4.0, sr=44100, speed=1.0):
     end_s = min(file_dur, start_s + window_s)
     start_s = max(0.0, end_s - window_s)
     duration = end_s - start_s
-    y, _ = librosa.load(filepath, sr=sr, offset=start_s, duration=duration, mono=True)
 
-    # Apply varispeed via interpolation (changes pitch + speed like tape)
-    if abs(speed - 1.0) > 0.01 and len(y) > 1:
-        new_len = max(1, int(len(y) / speed))
-        y = np.interp(
-            np.linspace(0, len(y) - 1, new_len),
-            np.arange(len(y)),
-            y,
-        ).astype(np.float32)
+    if stereo:
+        y, _ = librosa.load(
+            filepath, sr=sr, offset=start_s, duration=duration, mono=False
+        )
+        # y: (channels, samples) or (samples,) if mono source
+        if y.ndim == 1:
+            y = np.stack([y, y])  # mono → stereo
+        elif y.shape[0] > 2:
+            y = y[:2]  # keep first 2 channels
 
-    return y
+        if abs(speed - 1.0) > 0.01 and y.shape[1] > 1:
+            new_len = max(1, int(y.shape[1] / speed))
+            xs_old = np.arange(y.shape[1])
+            xs_new = np.linspace(0, y.shape[1] - 1, new_len)
+            y = np.stack(
+                [
+                    np.interp(xs_new, xs_old, y[ch]).astype(np.float32)
+                    for ch in range(2)
+                ]
+            )
+
+        return y.T  # (samples, 2)
+
+    else:
+        y, _ = librosa.load(
+            filepath, sr=sr, offset=start_s, duration=duration, mono=True
+        )
+        if abs(speed - 1.0) > 0.01 and len(y) > 1:
+            new_len = max(1, int(len(y) / speed))
+            y = np.interp(
+                np.linspace(0, len(y) - 1, new_len),
+                np.arange(len(y)),
+                y,
+            ).astype(np.float32)
+        return y
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +199,11 @@ def cepwipe_core(
 
 
 def spectral_ola(segments, overlaps_s, blend_fn_up, blend_fn_down, sr=44100):
-    """OLA using alternating up/down cepstral wipe for overlap regions."""
+    """OLA using alternating up/down cepstral wipe for overlap regions.
+
+    Segments can be 1-D (mono) or 2-D (samples, channels).  The blend
+    functions handle both cases transparently.
+    """
     if not segments:
         return np.array([], dtype=np.float32)
     if len(segments) == 1:
@@ -198,27 +229,41 @@ def spectral_ola(segments, overlaps_s, blend_fn_up, blend_fn_down, sr=44100):
     # Fade edges
     fade_n = min(1024, len(out) // 4)
     if fade_n > 0:
-        out[:fade_n] *= np.linspace(0, 1, fade_n, dtype=np.float32)
-        out[-fade_n:] *= np.linspace(1, 0, fade_n, dtype=np.float32)
+        fade_in = np.linspace(0, 1, fade_n, dtype=np.float32)
+        fade_out = np.linspace(1, 0, fade_n, dtype=np.float32)
+        if out.ndim == 2:
+            fade_in = fade_in[:, np.newaxis]
+            fade_out = fade_out[:, np.newaxis]
+        out[:fade_n] *= fade_in
+        out[-fade_n:] *= fade_out
 
     return out.astype(np.float32)
 
 
-def make_blend_fn(direction, n_fft, taper):
+def make_blend_fn(direction, n_fft, taper, curve_power=3.0, phase_mode="magdist"):
     curve_type = "ease_out" if direction == "down" else "ease_in"
 
     def fn(a, b, sr):
+        # Handle stereo: process each channel independently
+        if a.ndim == 2 and b.ndim == 2:
+            n = min(len(a), len(b))
+            result = np.zeros((n, a.shape[1]), dtype=np.float32)
+            for ch in range(a.shape[1]):
+                result[:, ch] = cepwipe_core(
+                    a[:n, ch], b[:n, ch], sr,
+                    n_fft=n_fft, hop_length=n_fft // 4,
+                    direction=direction, curve_type=curve_type,
+                    curve_power=curve_power, taper=taper,
+                    phase_mode=phase_mode,
+                )
+            return result
+
         return cepwipe_core(
-            a,
-            b,
-            sr,
-            n_fft=n_fft,
-            hop_length=n_fft // 4,
-            direction=direction,
-            curve_type=curve_type,
-            curve_power=3.0,
-            taper=taper,
-            phase_mode="magdist",
+            a, b, sr,
+            n_fft=n_fft, hop_length=n_fft // 4,
+            direction=direction, curve_type=curve_type,
+            curve_power=curve_power, taper=taper,
+            phase_mode=phase_mode,
         )
 
     return fn
@@ -333,25 +378,31 @@ async def build_similarity_pool(
 
 
 def render_two_streams(
-    segments_a, overlaps_a, segments_b, overlaps_b, fn_up, fn_down, sr=44100
+    segments_a, overlaps_a, segments_b, overlaps_b, fn_up, fn_down,
+    sr=44100, mix_levels=(0.7, 0.7),
 ):
-    """Render two independent OLA streams and mix them."""
+    """Render two independent OLA streams and mix them.
+
+    mix_levels: (gain_a, gain_b) applied to each stream before summing.
+    Supports both mono (1-D) and stereo (samples, 2) segments.
+    """
     rendered_a = spectral_ola(segments_a, overlaps_a, fn_up, fn_down, sr)
     rendered_b = spectral_ola(segments_b, overlaps_b, fn_up, fn_down, sr)
 
     if len(rendered_a) == 0:
-        return rendered_b
+        return rendered_b * mix_levels[1]
     if len(rendered_b) == 0:
-        return rendered_a
+        return rendered_a * mix_levels[0]
 
     # Pad to same length and mix
     max_len = max(len(rendered_a), len(rendered_b))
-    a_padded = np.zeros(max_len, dtype=np.float32)
-    b_padded = np.zeros(max_len, dtype=np.float32)
+    shape = (max_len,) if rendered_a.ndim == 1 else (max_len, rendered_a.shape[1])
+    a_padded = np.zeros(shape, dtype=np.float32)
+    b_padded = np.zeros(shape, dtype=np.float32)
     a_padded[: len(rendered_a)] = rendered_a
     b_padded[: len(rendered_b)] = rendered_b
 
-    return 0.7 * a_padded + 0.7 * b_padded
+    return mix_levels[0] * a_padded + mix_levels[1] * b_padded
 
 
 # ---------------------------------------------------------------------------

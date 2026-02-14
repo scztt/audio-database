@@ -1,9 +1,9 @@
-"""Tidal compose — read a YAML config, run the random walk + DB queries,
-produce a lean score (YAML) with transition structure and parameters.
+"""Tidal compose v2 — sine tide, deterministic section lengths, no path queries.
 
-The score does NOT contain interpolation paths — the renderer re-queries
-the database using the source/dest/search settings. This keeps the score
-small and human-editable.
+Reads a YAML config, runs the random walk + similarity pool, produces a lean
+score (YAML) with section structure.  The score does NOT contain interpolation
+paths or subdivision details — the renderer generates those from the section
+seed and queries the database.
 
 Usage:
     python tidal_compose.py tidal_config.yaml [-o score.yaml]
@@ -19,7 +19,7 @@ import numpy as np
 import yaml
 
 from audiodb.database import AudioDatabase
-from tidal_engine import build_similarity_pool, loglerp, random_entry
+from tidal_engine import build_similarity_pool, random_entry
 
 
 # ---------------------------------------------------------------------------
@@ -48,11 +48,7 @@ def load_config(path):
 
 
 def _parse_models(search_cfg):
-    """Extract model names and weights from config's models dict.
-
-    Config format:  models: {vggish: 0.5, mel: 0.5}
-    Returns:        (["vggish", "mel"], [0.5, 0.5])
-    """
+    """Extract model names and weights from config's models dict."""
     models_dict = search_cfg["models"]
     names = list(models_dict.keys())
     weights = list(models_dict.values())
@@ -60,16 +56,15 @@ def _parse_models(search_cfg):
 
 
 # ---------------------------------------------------------------------------
-# Parameter generation from tide + config
+# Distribution helpers
 # ---------------------------------------------------------------------------
 
 
 def _resolve_skew(cfg_dict):
-    """Compute skew exponent from {min, max, mid} or return explicit skew.
+    """Compute skew exponent from {min, max, mid}.
 
-    If 'mid' is present, reverse-engineer skew so the median of the
-    distribution equals mid:  skew = log((mid-min)/(max-min)) / log(0.5).
-    If mid == (min+max)/2, skew = 1 (uniform).  mid closer to min → skew > 1.
+    skew = log((mid-min)/(max-min)) / log(0.5).
+    mid == (min+max)/2 → skew = 1 (uniform).  mid closer to min → skew > 1.
     """
     if "mid" in cfg_dict:
         lo, hi = cfg_dict["min"], cfg_dict["max"]
@@ -85,60 +80,31 @@ def _skewed_uniform(rng, lo, hi, skew=1.0):
     return lo + (hi - lo) * float(rng.uniform() ** skew)
 
 
-def _jittered_loglerp(value_deep, value_fast, tide, jitter, rng):
-    """loglerp(deep, fast, tide) * pow(2, uniform(-jitter, +jitter)).
+# ---------------------------------------------------------------------------
+# Tide
+# ---------------------------------------------------------------------------
 
-    jitter is in octaves: 0.15 ≈ ±10% variation, 1.0 = ±1 octave.
+
+def compute_tide(time_s, speed, start_phase):
+    """Sine tide oscillator: returns value in [-1, +1].
+
+    speed = period in seconds for one full cycle.
     """
-    base = float(loglerp(value_deep, value_fast, tide))
-    if jitter > 0:
-        base *= float(2.0 ** rng.uniform(-jitter, jitter))
-    return base
+    return float(np.sin(time_s * 2 * np.pi / speed + start_phase))
 
 
-def generate_tide_params(tide, rng, cfg):
-    """Generate grain, overlap, section_duration, n_fft from tide."""
-    gc = cfg["grain_duration"]
-    grain = _jittered_loglerp(gc["deep"], gc["fast"], tide, gc.get("jitter", 0.1), rng)
-    grain = float(np.clip(grain, gc["clip"][0], gc["clip"][1]))
-
-    oc = cfg["grain_overlap"]
-    ext = oc.get("extreme", {})
-    if (
-        ext
-        and tide < ext.get("tide_threshold", 0.3)
-        and rng.uniform() < ext.get("prob", 0.1)
-    ):
-        overlap = _jittered_loglerp(
-            ext["deep"],
-            ext["fast"],
-            tide / ext["tide_threshold"],
-            oc.get("jitter", 0.1),
-            rng,
-        )
+def tide_label(tide):
+    """Character label for tide value (-1..+1)."""
+    if tide < -0.6:
+        return "#### FAST"
+    elif tide < -0.2:
+        return "###  falling"
+    elif tide < 0.2:
+        return "##   neutral"
+    elif tide < 0.6:
+        return "#    rising"
     else:
-        overlap = _jittered_loglerp(
-            oc["deep"], oc["fast"], tide, oc.get("jitter", 0.1), rng
-        )
-    overlap *= oc.get("boost", 1.0)
-    overlap = float(np.clip(overlap, oc["clip"][0], oc["clip"][1]))
-
-    tc = cfg["section_duration"]
-    trans_dur = _jittered_loglerp(
-        tc["deep"], tc["fast"], tide, tc.get("jitter", 0.1), rng
-    )
-    trans_dur = float(np.clip(trans_dur, tc["clip"][0], tc["clip"][1]))
-
-    # FFT band selection
-    bc = cfg["blend"]
-    n_fft = 2048  # fallback
-    for band in bc["bands"]:
-        lo, hi = band["tide"]
-        if lo <= tide < hi or (hi == 1.0 and tide >= 1.0):
-            n_fft = int(rng.choice(band["sizes"]))
-            break
-
-    return grain, overlap, trans_dur, n_fft
+        return ".    DEEP"
 
 
 # ---------------------------------------------------------------------------
@@ -147,13 +113,15 @@ def generate_tide_params(tide, rng, cfg):
 
 
 async def compose(cfg, config_path=None):
-    """Run the compose stage: random walk + DB queries -> score dict."""
+    """Run the compose stage: pick sections, build score dict.
+
+    No interpolation queries — the renderer handles those.
+    """
     rng = np.random.default_rng(cfg["seed"])
     sr = cfg["output"]["sample_rate"]
 
     # Parse search config
     search = cfg["search"]
-    model_names, model_weights = _parse_models(search)
     anchor_cfg = cfg.get("anchors", {})
     scales = list(
         {
@@ -197,207 +165,136 @@ async def compose(cfg, config_path=None):
         print(f"  Total pool: {len(similarity_pool)} unique entries")
 
     pool_probability = anchor_cfg.get("probability", 0.20)
-
-    target_s = cfg["target_minutes"] * 60
-    tide_adv = cfg["tide"].get("advance", {"min": 0.10, "max": 0.25})
-    stream_cfg = cfg.get("streams", {})
-    ch_drift = stream_cfg.get("channel_drift", {"min": 0.02, "max": 0.06})
-    bal_center = 0.5
-    bal_range = 0.4
-    boost_cfg = cfg.get("pool_boost", {})
-    blend_cfg = cfg["blend"]
-    min_steps = cfg.get("min_steps", 4)
-
-    # Oscillator state
-    tide_phase = 0.0
-    channel_phase = 0.0
-    total_estimated_s = 0.0
-    pair_idx = 0
-    transitions = []
-    t_start = time.perf_counter()
-
-    source = random_entry(db, rng, search["scale"], search["mode"])
     root = cfg["sounds_root"]
 
     def _rel(filepath):
         """Make path relative to sounds_root if possible."""
         if filepath.startswith(root):
-            return filepath[len(root) :]
+            return filepath[len(root):]
         return filepath
 
-    print(f"\nTarget: {cfg['target_minutes']} min ({target_s:.0f}s)")
+    # --- Tide setup ---
+    tide_cfg = cfg["tide"]
+    tide_start_phase = float(rng.uniform(0, 2 * np.pi))
+
+    # --- Generate section lengths ---
+    sec_cfg = cfg["section_length"]
+    overall_time = float(cfg["overall_time"])
+    section_lengths = []
+    total = 0.0
+    while total < overall_time:
+        length = _skewed_uniform(
+            rng, sec_cfg["min"], sec_cfg["max"], _resolve_skew(sec_cfg)
+        )
+        section_lengths.append(length)
+        total += length
+
+    # Trim first and last to fit exactly
+    overshoot = total - overall_time
+    if overshoot > 0 and len(section_lengths) >= 2:
+        trim_each = overshoot / 2.0
+        section_lengths[0] = max(2.0, section_lengths[0] - trim_each)
+        section_lengths[-1] = max(2.0, section_lengths[-1] - trim_each)
+        # Recalc and fix any remaining overshoot
+        total = sum(section_lengths)
+        if total > overall_time:
+            section_lengths[-1] = max(1.0, section_lengths[-1] - (total - overall_time))
+    elif overshoot > 0 and len(section_lengths) == 1:
+        section_lengths[0] = overall_time
+
+    actual_total = sum(section_lengths)
+
+    print(f"\nTarget: {overall_time:.0f}s ({overall_time / 60:.1f} min)")
+    print(f"Generated {len(section_lengths)} sections, total {actual_total:.1f}s")
+    print(f"Tide: speed={tide_cfg['speed']}s, "
+          f"deep={tide_cfg['deep_weight']}, fast={tide_cfg['fast_weight']}")
     print("=" * 70)
 
-    while total_estimated_s < target_s:
-        # Advance tide
-        tide_phase += _skewed_uniform(
-            rng, tide_adv["min"], tide_adv["max"], _resolve_skew(tide_adv)
-        )
-        tide = float((1.0 - np.cos(tide_phase * 2 * np.pi)) / 2.0)
+    # --- Channel drift ---
+    stream_cfg = cfg.get("streams", {})
+    ch_drift = stream_cfg.get("channel_drift", {"min": 0.02, "max": 0.06})
+    channel_phase = 0.0
 
-        # Advance channel drift
+    # --- Build sections ---
+    source = random_entry(db, rng, search["scale"], search["mode"])
+    sections = []
+    start_time = 0.0
+    t_start = time.perf_counter()
+
+    for i, length in enumerate(section_lengths):
+        # Tide at section midpoint
+        mid_time = start_time + length / 2.0
+        tide = compute_tide(mid_time, tide_cfg["speed"], tide_start_phase)
+
+        # Channel drift
         channel_phase += _skewed_uniform(
             rng, ch_drift["min"], ch_drift["max"], _resolve_skew(ch_drift)
         )
-        prob_a = bal_center + bal_range * np.sin(channel_phase * 2 * np.pi)
+        prob_a = 0.5 + 0.4 * float(np.sin(channel_phase * 2 * np.pi))
 
         # Destination type: pool or random
         if similarity_pool and rng.uniform() < pool_probability:
-            dest_type = "pool"
-        else:
-            dest_type = "random"
-
-        # Generate START and END params (parameter slewing)
-        g_start, ov_start, trans_dur, n_fft = generate_tide_params(tide, rng, cfg)
-        g_end, ov_end, _, _ = generate_tide_params(tide, rng, cfg)
-
-        # Pool boost: denser grains when drawing from pool
-        if dest_type == "pool":
-            ov_min = boost_cfg.get("overlap_min", 8.0)
-            g_mult = boost_cfg.get("grain_mult", 2.0)
-            ov_start = max(ov_start, ov_min)
-            ov_end = max(ov_end, ov_min)
-            g_start *= g_mult
-            g_end *= g_mult
-
-        taper = max(4, n_fft // blend_cfg.get("taper_divisor", 16))
-        grain_avg = (g_start + g_end) / 2.0
-        ov_avg = (ov_start + ov_end) / 2.0
-        hop_avg = grain_avg / ov_avg
-        n_steps = max(min_steps, int(trans_dur / hop_avg))
-
-        # Choose destination
-        if dest_type == "pool":
             dest = similarity_pool[int(rng.integers(0, len(similarity_pool)))]
+            dest_type = "pool"
             tag = "  (pool)"
         else:
             dest = random_entry(db, rng, search["scale"], search["mode"])
+            dest_type = "random"
             tag = ""
 
-        # Verify the query works before committing
-        t_query = time.perf_counter()
-        try:
-            path = await db.interpolate(
-                source_a=(source["file"], source["start"]),
-                source_b=(dest["file"], dest["start"]),
-                n_steps=n_steps,
-                models=model_names,
-                weights=model_weights,
-                pool_k=search["rerank_k"],
-                scale=search["scale"],
-                mode=search["mode"],
-                no_repeats=search.get("no_repeats", True),
-            )
-        except Exception as e:
-            print(f"  QUERY ERROR: {e} -- skipping")
-            source = dest
-            continue
-
-        if not path:
-            print(" -- empty, skipping")
-            source = dest
-            continue
-
-        query_time = time.perf_counter() - t_query
-        actual_steps = len(path)
-
-        # Character label
-        if tide < 0.2:
-            char = "#### DEEP"
-        elif tide < 0.4:
-            char = "###  rising"
-        elif tide < 0.6:
-            char = "##   surface"
-        elif tide < 0.8:
-            char = "#    falling"
-        else:
-            char = ".    FAST"
+        # Section seed
+        section_seed = int(rng.integers(0, 2**32))
 
         a_name = Path(source["file"]).stem[:25]
         b_name = Path(dest["file"]).stem[:25]
-
-        # Estimate duration
-        est_dur = trans_dur
-        total_estimated_s += est_dur
-
-        # Per-section seed for render-time randomness
-        section_seed = int(rng.integers(0, 2**32))
+        label = tide_label(tide)
 
         print(
-            f"\n[{pair_idx:3d}] {char} t={tide:.2f}  "
-            f"{a_name} -> {b_name}{tag}\n"
-            f"       grain={g_start:.1f}->{g_end:.1f}s  "
-            f"ov={ov_start:.1f}->{ov_end:.1f}x  "
-            f"trans={trans_dur:.0f}s  steps={actual_steps}  "
-            f"fft={n_fft}  ch={prob_a:.2f}"
-        )
-        print(
-            f"  query: {query_time:.1f}s  "
-            f"est: {est_dur:.0f}s  "
-            f"total: {total_estimated_s:.0f}/{target_s:.0f}s"
+            f"[{i:3d}] {label} tide={tide:+.2f}  "
+            f"{a_name} -> {b_name}{tag}  "
+            f"len={length:.1f}s  @{start_time:.0f}s  ch={prob_a:.2f}"
         )
 
-        # Build lean score transition entry
-        src_time = round(float(source["start"]), 3)
-        dst_time = round(float(dest["start"]), 3)
-
-        destination = {
-            "file": _rel(dest["file"]),
-            "time": dst_time,
-            "type": dest_type,
-        }
-
-        transition = {
+        sections.append({
             "seed": section_seed,
-            "tide": round(float(tide), 6),
             "source": {
                 "file": _rel(source["file"]),
-                "time": src_time,
+                "time": round(float(source["start"]), 3),
             },
-            "destination": destination,
-            "grain_duration": {
-                "start": round(float(g_start), 3),
-                "end": round(float(g_end), 3),
+            "destination": {
+                "file": _rel(dest["file"]),
+                "time": round(float(dest["start"]), 3),
+                "type": dest_type,
             },
-            "grain_overlap": {
-                "start": round(float(ov_start), 3),
-                "end": round(float(ov_end), 3),
-            },
-            "blend": {
-                "type": "updown",
-                "fft_size": n_fft,
-                "taper": taper,
-                "duration": round(float(trans_dur), 3),
-                "steps": n_steps,
-            },
-            "channel": {
-                "phase": round(float(channel_phase), 4),
-                "prob_a": round(float(prob_a), 4),
-            },
-        }
+            "length": round(float(length), 3),
+            "start_time": round(float(start_time), 3),
+            "tide": round(float(tide), 6),
+            "channel": {"prob_a": round(float(prob_a), 4)},
+        })
 
-        transitions.append(transition)
-        pair_idx += 1
+        start_time += length
         source = dest
 
     print(f"\n{'=' * 70}")
-    print(f"Composed {pair_idx} transitions, " f"~{total_estimated_s:.0f}s estimated")
-    print(f"Compose time: " f"{(time.perf_counter() - t_start) / 60:.1f} minutes")
+    print(f"Composed {len(sections)} sections, {actual_total:.0f}s total")
+    print(f"Compose time: {(time.perf_counter() - t_start):.1f}s")
 
-    # Assemble score
-    speed_range = cfg.get("speed_range", 0.3)
+    # --- Assemble score ---
+    blend_cfg = cfg.get("blend", {})
+    boost_cfg = cfg.get("pool_boost", {})
+
     score = {
-        "version": 1,
+        "version": 2,
         "metadata": {
             "config_file": (str(config_path) if config_path else None),
             "master_seed": cfg["seed"],
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "similarity_pool_size": len(similarity_pool),
-            "total_transitions": len(transitions),
-            "estimated_duration_s": round(total_estimated_s),
+            "total_sections": len(sections),
+            "total_duration_s": round(actual_total),
         },
         "render": {
-            "sounds_root": cfg["sounds_root"],
+            "sounds_root": root,
             "sample_rate": sr,
             "output_directory": cfg["output"]["directory"],
             "output_filename": cfg["output"]["filename"],
@@ -408,26 +305,41 @@ async def compose(cfg, config_path=None):
                 "rerank_k": search["rerank_k"],
                 "no_repeats": search.get("no_repeats", True),
             },
-            "speed_range": speed_range,
+            "tide": {
+                "deep_weight": tide_cfg["deep_weight"],
+                "fast_weight": tide_cfg["fast_weight"],
+                "speed": tide_cfg["speed"],
+                "start_phase": round(float(tide_start_phase), 6),
+            },
+            "subdivision_length": cfg["subdivision_length"],
+            "grain_step": cfg["grain_step"],
+            "grain_overlap": cfg["grain_overlap"],
+            "blend_fft_size": cfg["blend_fft_size"],
             "blend": {
+                "taper_divisor": blend_cfg.get("taper_divisor", 16),
                 "curve_power": blend_cfg.get("curve_power", 3.0),
                 "phase_mode": blend_cfg.get("phase_mode", "magdist"),
             },
+            "speed_range": cfg.get("speed_range", 0.3),
             "streams": {
                 "mix_levels": stream_cfg.get("mix_levels", [0.7, 0.7]),
                 "min_grains_per_stream": stream_cfg.get("min_grains_per_stream", 2),
             },
+            "pool_boost": {
+                "overlap_mult": boost_cfg.get("overlap_mult", 1.0),
+                "grain_mult": boost_cfg.get("grain_mult", 1.0),
+            },
             "mastering": cfg.get(
                 "mastering",
                 {
-                    "per_transition_peak": 0.9,
+                    "per_section_peak": 0.9,
                     "final_peak": 0.9,
                     "fade_in": 3.0,
                     "fade_out": 3.0,
                 },
             ),
         },
-        "transitions": transitions,
+        "sections": sections,
     }
 
     return score
