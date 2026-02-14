@@ -1,0 +1,169 @@
+# BATHYMETRY
+# A 40-minute deep exploration. Always submerged, always dense.
+# The tide barely surfaces — it oscillates between extreme depth
+# and moderate density, never reaching true clarity. Sounds circle
+# back in warped forms. Spectral blending is always smooth.
+# Wide pitch variation creates an underwater quality.
+#
+# Anchors: drones, sci-fi atmospheres, stretched field recordings,
+# Coltrane's horn becoming a ghost of itself.
+#
+# Usage:
+#   python tidal_compose.py tidal_bathymetry.yaml
+#   python tidal_render.py tidal_bathymetry_score.yaml
+
+version: 1
+
+sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+seed: 27182
+target_minutes: 40
+
+output:
+  directory: "report_interp_showcase"
+  filename: "bathymetry.wav"
+  sample_rate: 44100
+
+# ---------------------------------------------------------------------------
+# Database search
+# ---------------------------------------------------------------------------
+search:
+  scale: "1s"
+  mode: "average"
+  models:
+    vggish: 0.75
+    mel: 0.25
+  rerank_k: 250
+  no_repeats: true
+
+# ---------------------------------------------------------------------------
+# Anchors
+# ---------------------------------------------------------------------------
+# Drones, atmospheres, ghostly voices, Coltrane's horn.
+# High pool probability — the piece keeps circling back.
+anchors:
+  search_scale: "6s"
+  pool_size: 600
+  probability: 0.35
+  items:
+    # A pure drone — the gravitational center
+    - file: "sampled/drone/1.wav"
+      time: 5.0
+    # Coltrane's horn stretched beyond recognition
+    - file: "sampled/drone/coltranehorn1.wav"
+      time: 3.0
+    # Alien atmospheres at two different moments
+    - file: "AlienIsolation-wav/350455364.ogg.wav"
+      time: 55.0
+    - file: "AlienIsolation-wav/350455364.ogg.wav"
+      time: 340.0
+    # SystemShock hiss — sustained spectral texture
+    - file: "SystemShock/amb/ALHISS1.WAV"
+      time: 1.0
+    # SystemShock ambient — a familiar room tone
+    - file: "SystemShock/amb/CLASSIC.WAV"
+      time: 8.0
+    # Human voices from far away, becoming spectral
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 4800.0
+
+# ---------------------------------------------------------------------------
+# Tide oscillator
+# ---------------------------------------------------------------------------
+# Very slow cycling, biased toward minimal advance.
+# The piece lingers in deep territory for long stretches.
+tide:
+  advance: { min: 0.03, max: 0.10, mid: 0.05 }
+
+# ---------------------------------------------------------------------------
+# Tide-mapped grain parameters
+# ---------------------------------------------------------------------------
+# Even "fast" values are still quite large — the piece is always dense.
+
+# Grain duration: always long. Deep = massive 18s washes, fast = still 1.5s.
+grain_duration:
+  deep: 18.0
+  fast: 1.5
+  clip: [0.8, 25.0]
+  jitter: 0.55
+
+# Grain overlap: always dense. Deep = extreme 12x, fast = still substantial 2.5x.
+grain_overlap:
+  deep: 12.0
+  fast: 2.5
+  clip: [1.5, 18.0]
+  jitter: 0.2
+  boost: 1.6
+  # Extra-dense events more likely and more extreme.
+  extreme:
+    prob: 0.18
+    tide_threshold: 0.35
+    deep: 16.0
+    fast: 6.0
+
+# Section duration: always substantial.
+section_duration:
+  deep: 70.0
+  fast: 8.0
+  clip: [5.0, 100.0]
+  jitter: 0.45
+
+min_steps: 5
+
+# ---------------------------------------------------------------------------
+# Pool boost
+# ---------------------------------------------------------------------------
+pool_boost:
+  overlap_min: 10.0
+  grain_mult: 2.5
+
+# ---------------------------------------------------------------------------
+# Spectral blend (cepstral wipe)
+# ---------------------------------------------------------------------------
+# Pushed toward large FFTs across the board. Even at high tide,
+# the smallest FFT is 2048. Deep zones use exclusively 16384.
+blend:
+  bands:
+    - tide: [0.0, 0.15]
+      sizes: [16384]
+    - tide: [0.15, 0.30]
+      sizes: [8192, 16384]
+    - tide: [0.30, 0.50]
+      sizes: [4096, 8192, 16384]
+    - tide: [0.50, 0.70]
+      sizes: [4096, 8192]
+    - tide: [0.70, 0.85]
+      sizes: [2048, 4096]
+    - tide: [0.85, 1.0]
+      sizes: [2048, 4096]
+  taper_divisor: 10
+  curve_power: 4.0
+  phase_mode: "magdist"
+
+# ---------------------------------------------------------------------------
+# Varispeed
+# ---------------------------------------------------------------------------
+# Wide pitch variation. 0.6 octaves = 0.66x to 1.52x speed.
+# Some grains will be noticeably pitched down, creating
+# a submerged, pressure-shifted quality.
+speed_range: 0.6
+
+# ---------------------------------------------------------------------------
+# Two-stream stereo
+# ---------------------------------------------------------------------------
+# Very slow channel drift — the spatial field barely moves.
+# Lower mix levels leave more headroom in the dense textures.
+streams:
+  mix_levels: [0.6, 0.6]
+  channel_drift: { min: 0.008, max: 0.025 }
+  min_grains_per_stream: 2
+
+# ---------------------------------------------------------------------------
+# Mastering
+# ---------------------------------------------------------------------------
+# Lower peak level for intimacy. Long fades — the piece
+# emerges from and dissolves into silence over many seconds.
+mastering:
+  per_transition_peak: 0.80
+  final_peak: 0.80
+  fade_in: 10.0
+  fade_out: 15.0
