@@ -90,19 +90,20 @@ Finds a chain of similar sounds that morphs from A to B.
 
 The tidal pipeline generates long (5-40+ minute) audio pieces by walking through the sound archive, blending grains with spectral (cepstral wipe) crossfades. You need to have run `analyze` and `build-index` first.
 
-To get the example configs, clone the repo:
+Example configs are here:
 
-```sh
-git clone <repo-url>
-cd audio-database
-```
+https://github.com/scztt/audio-database/tree/refactor/new-database/examples
+
+This score provides full documentation of parameters:
+
+https://github.com/scztt/audio-database/blob/refactor/new-database/examples/tidal_config.yaml
 
 ### 1. Compose a score
 
 Reads a YAML config describing the piece (anchors, tide, grain parameters), queries the database for a similarity pool, and writes a deterministic score.
 
 ```sh
-audio-db tidal compose examples/tidal_config.yaml
+audio-db tidal compose ~/Desktop/tidal_config.yaml
 ```
 
 Outputs `tidal_config_score.yaml`. The score captures all random decisions so rendering is reproducible.
@@ -116,18 +117,6 @@ audio-db tidal render tidal_config_score.yaml
 ```
 
 Outputs a WAV file and a markdown log to the directory specified in the config. Rendering a 30-minute piece takes roughly 15-30 minutes.
-
-### Config files
-
-See `examples/tidal_config.yaml` for a fully-documented example config. The key sections are:
-
-- **anchors** -- recurring "home" sounds that shape the piece's identity
-- **tide** -- a slow oscillator controlling the mood (deep/layered vs fast/crisp)
-- **grain_step / grain_overlap** -- how dense the texture is
-- **blend_fft_size** -- FFT size for spectral crossfades (larger = smoother)
-- **speed_range** -- pitch/speed variation per grain
-
-Several example configs are included in `examples/`: `tidal_bathymetry.yaml` (40min deep immersion), `tidal_v2_drift.yaml` (slow tide), `tidal_v2_pulse.yaml` (rhythmic), etc.
 
 ## OSC server
 
