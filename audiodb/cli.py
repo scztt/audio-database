@@ -470,6 +470,9 @@ def tidal_compose(
     output: Optional[str] = typer.Option(
         None, "-o", "--output", help="Score output path (default: <config>_score.yaml)"
     ),
+    render_wav: Optional[str] = typer.Option(
+        None, "--render", help="Also render to this WAV path after composing"
+    ),
 ):
     """Compose a tidal score from a config file."""
     from .tidal.compose import load_config, compose, save_score
@@ -479,6 +482,10 @@ def tidal_compose(
         score = await compose(cfg, config_path=config)
         out_path = output or Path(config).stem + "_score.yaml"
         save_score(score, out_path)
+
+        if render_wav is not None:
+            from .tidal.render import render
+            await render(score, output_override=render_wav)
 
     _run(_run_compose())
 
