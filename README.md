@@ -32,7 +32,7 @@ All commands below assume your sound files live under a root directory (e.g. `/p
 
 ### Analyze audio files
 
-Extracts VGGish and Mel features from every audio file, writes `.audiodb` sidecar files next to each audio file. WHen new files are added, just run the command again to analyze only the new files.
+Extracts VGGish and Mel features from every audio file, writes `.audiodb` sidecar files next to each audio file. When new files are added, just run the command again to analyze only the new files.
 
 ```sh
 audio-db analyze /path/to/sounds/
@@ -47,10 +47,20 @@ you can render a score. Takes a minute or two for ~28K files.
 Databases are stored in the root directory you point to. When searching or
 rendering, you have to specify the same folder to find the files.
 You can also build databases for sub-folders as well - pointing to the
-subfolders will use on the files from that subfolder.
+subfolders will use only the files from that subfolder.
 
 ```sh
 audio-db build-index /path/to/sounds/
+```
+
+### Browse the database
+
+```sh
+# List all files in the database
+audio-db list --root /path/to/sounds/
+
+# Pick a random file + time segment
+audio-db shuffle --root /path/to/sounds/
 ```
 
 ### Search for similar sounds
@@ -78,12 +88,18 @@ Finds a chain of similar sounds that morphs from A to B.
 
 ## Tidal: long-form audio generation
 
-The tidal pipeline generates long (5-40+ minute) audio pieces by walking through the sound archive, blending grains with spectral (cepstral wipe) crossfades. It runs in two stages:
+The tidal pipeline generates long (5-40+ minute) audio pieces by walking through the sound archive, blending grains with spectral (cepstral wipe) crossfades. You need to have run `analyze` and `build-index` first.
+
+To get the example configs, clone the repo:
+
+```sh
+git clone <repo-url>
+cd audio-database
+```
 
 ### 1. Compose a score
 
 Reads a YAML config describing the piece (anchors, tide, grain parameters), queries the database for a similarity pool, and writes a deterministic score.
-
 
 ```sh
 audio-db tidal compose examples/tidal_config.yaml
