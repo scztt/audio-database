@@ -1,0 +1,103 @@
+# DEEP SINGLE — v2
+# One 5-minute section. 100% anchor pool. 16x grain overlap.
+# Always deep, large FFTs, small taper. Extremely dense layering.
+#
+# Usage:
+#   audio-db tidal compose examples/tidal_v2_deep_single.yaml
+#   audio-db tidal render tidal_v2_deep_single_score.yaml
+
+version: 2
+
+sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+seed: 777778
+overall_time: 300 # 5 minutes
+
+output:
+  directory: "report_v2_tests"
+  filename: "deep_single.wav"
+  sample_rate: 44100
+
+search:
+  scale: "1s"
+  mode: "average"
+  models:
+    vggish: 0.6
+    mel: 0.4
+  pool_size: 10
+  no_repeats: true
+
+anchors:
+  search_scale: "6s"
+  pool_size: 1
+  probability: 1.0 # always anchor pool
+  items:
+    - file: "cello/scelsi.wav"
+      time: 2.0
+    - file: "sampled/drone/1.wav"
+      time: 2.0
+
+tide:
+  deep_weight: 100.0
+  fast_weight: 1.0
+  speed: 600 # 10 min cycle, irrelevant since always deep
+
+# One section — min ≈ max
+section_length:
+  min: 500.0
+  max: 1301.0
+
+subdivision_length:
+  deep:
+    min: 20.0
+    max: 60.0
+    mid: 35.0
+  fast:
+    min: 10.0
+    max: 30.0
+    mid: 20.0
+
+grain_step:
+  deep:
+    min: 2.0
+    max: 5.0
+    mid: 3.0
+  fast:
+    min: 1.0
+    max: 3.0
+    mid: 2.0
+
+grain_overlap:
+  deep:
+    min: 14.0
+    max: 18.0
+    mid: 16.0
+  fast:
+    min: 12.0
+    max: 16.0
+    mid: 14.0
+
+blend_fft_size:
+  deep: [16384]
+  fast: [8192, 16384]
+
+blend:
+  taper: 0.021 # small taper — sharp cepstral transitions
+  curve_power: 4.0
+  phase_mode: "magdist"
+
+speed_range: { min: -0.35, max: 0.35 }
+
+streams:
+  mix_levels: [0.55, 0.55]
+  channel_drift: { min: 0.005, max: 0.015 }
+  min_grains_per_stream: 2
+
+pool_boost:
+  overlap_mult: 1.0 # already 16x, no boost needed
+  grain_mult: 1.0
+
+mastering:
+  per_section_peak: 0.85
+  final_peak: 0.85
+  fade_in: 8.0
+  fade_out: 10.0

@@ -23,8 +23,16 @@ clusters.json
 # OS
 .DS_Store
 
-# PDM
+# Package managers
 pdm.lock
+uv.lock
+.python-version
+
+# Generated outputs
+report_*/
+test_cepwipe_output/
+*_score.yaml
+score_*.yaml
 
 # IDE
 .idea/

@@ -1,0 +1,130 @@
+# DRIFT — v2
+# A 20-minute deep immersion. The tide barely moves — almost always
+# in deep territory. Long grains, heavy layering, large FFTs.
+# Everything is slow and submerged. Pool sounds recur frequently.
+#
+# Usage:
+#   audio-db tidal compose examples/tidal_v2_drift.yaml
+#   audio-db tidal render tidal_v2_drift_score.yaml
+
+version: 2
+
+sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+seed: 31415
+overall_time: 480 # 20 minutes
+
+output:
+  directory: "report_v2_tests"
+  filename: "drift.wav"
+  sample_rate: 44100
+
+# ---------------------------------------------------------------------------
+# Database search
+# ---------------------------------------------------------------------------
+search:
+  scale: "1s"
+  mode: "average"
+  models:
+    vggish: 0.6
+    mel: 0.4
+  pool_size: 200
+  no_repeats: true
+
+# ---------------------------------------------------------------------------
+# Anchors — drones, atmospheres
+# ---------------------------------------------------------------------------
+anchors:
+  search_scale: "6s"
+  pool_size: 20
+  probability: 1.0
+  items:
+    - file: "drumbreaks/away/away-1.wav"
+      time: 1.0
+    - file: "poems/Anna Hallberg/Hallberg-Anna_04_On-Your-Marks_Close-Listening_KWH-UPenn_10-6-10.flac"
+      time: 524.0
+    - file: "slurp/337785__philllchabbb__squeezing-lemon.wav"
+      time: 16.0
+    - file: "Beach Boys - Kokomo.flac"
+      time: 67.0
+
+# ---------------------------------------------------------------------------
+# Tide — very slow, biased deep
+# ---------------------------------------------------------------------------
+tide:
+  deep_weight: 4.0
+  fast_weight: 1.0
+  speed: 100 # 30-minute cycle — barely surfaces
+
+# ---------------------------------------------------------------------------
+# Section lengths — long sections
+# ---------------------------------------------------------------------------
+section_length:
+  min: 25.0
+  max: 80.0
+  mid: 45.0
+
+# ---------------------------------------------------------------------------
+# Subdivisions
+# ---------------------------------------------------------------------------
+subdivision_length:
+  deep:
+    min: 15.0
+    max: 35.0
+    mid: 18.0
+  fast:
+    min: 4.0
+    max: 10.0
+    mid: 8.0
+
+# Grain step: seconds between grain triggers
+grain_step:
+  deep:
+    min: 2.5
+    max: 7.0
+    mid: 4.5
+  fast:
+    min: 0.5
+    max: 2.0
+    mid: 1.0
+
+# Grain overlap: multiplier on grain_step for duration (layers at once)
+grain_overlap:
+  deep:
+    min: 3.0
+    max: 10.0
+    mid: 4.0
+  fast:
+    min: 2.0
+    max: 4.0
+    mid: 3.0
+
+# FFT sizes
+blend_fft_size:
+  deep: [8192, 16384]
+  fast: [4096, 8192]
+
+blend:
+  taper: 0.083
+  curve_power: 4.0
+  phase_mode: "magdist"
+
+# Varispeed — moderate pitch drift for underwater feel
+speed_range: { min: -0.1, max: 0.1 }
+
+# Stereo streams
+streams:
+  mix_levels: [0.6, 0.6]
+  channel_drift: { min: 0.01, max: 0.03 }
+  min_grains_per_stream: 2
+
+# Pool boost — extra dense when returning to anchors
+pool_boost:
+  overlap_mult: 1.5
+  grain_mult: 1.3
+
+# Mastering — long fades, quiet
+mastering:
+  per_section_peak: 0.85
+  final_peak: 0.85
+  fade_in: 8.0
+  fade_out: 12.0

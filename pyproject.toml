@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "audio-database"
 version = "0.2.0"
@@ -28,11 +32,11 @@ dependencies = [
 [project.scripts]
 audio-db = "audiodb.cli:app"
 
-[tool.pdm]
-distribution = false
-
 [tool.pdm.resolution.overrides]
 resampy = ">=0.4"
+
+[tool.uv]
+override-dependencies = ["resampy>=0.4"]
 
 [dependency-groups]
 dev = [

@@ -177,7 +177,7 @@ def models_needing_analysis(audio_path: Path,
 def find_audio_files(root: str) -> List[Path]:
     """Walk directory tree and find all audio files."""
     audio_files = []
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in os.walk(root, followlinks=True):
         for fn in filenames:
             if fn.startswith('.'):
                 continue
@@ -190,7 +190,7 @@ def find_audio_files(root: str) -> List[Path]:
 def all_sidecars(root: str) -> List[Path]:
     """Find all sidecar files under root. Prefers newer formats."""
     seen_audio = {}
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in os.walk(root, followlinks=True):
         for fn in filenames:
             fn_lower = fn.lower()
             for sc_ext in SIDECAR_EXTS:

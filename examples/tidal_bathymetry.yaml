@@ -1,0 +1,150 @@
+# BATHYMETRY — v2
+# A 40-minute deep exploration. Always submerged, always dense.
+# The tide barely surfaces — it oscillates between extreme depth
+# and moderate density, never reaching true clarity. Sounds circle
+# back in warped forms. Spectral blending is always smooth.
+# Wide pitch variation creates an underwater quality.
+#
+# Anchors: drones, sci-fi atmospheres, stretched field recordings,
+# Coltrane's horn becoming a ghost of itself.
+#
+# Usage:
+#   audio-db tidal compose examples/tidal_bathymetry.yaml
+#   audio-db tidal render tidal_bathymetry_score.yaml
+
+version: 2
+
+sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
+seed: 27182
+overall_time: 2400  # 40 minutes
+
+output:
+  directory: "report_interp_showcase"
+  filename: "bathymetry.wav"
+  sample_rate: 44100
+
+# ---------------------------------------------------------------------------
+# Database search
+# ---------------------------------------------------------------------------
+search:
+  scale: "1s"
+  mode: "average"
+  models:
+    vggish: 0.75
+    mel: 0.25
+  pool_size: 250
+  no_repeats: true
+
+# ---------------------------------------------------------------------------
+# Anchors
+# ---------------------------------------------------------------------------
+# Drones, atmospheres, ghostly voices, Coltrane's horn.
+# High pool probability — the piece keeps circling back.
+anchors:
+  search_scale: "6s"
+  pool_size: 600
+  probability: 0.35
+  items:
+    # A pure drone — the gravitational center
+    - file: "sampled/drone/1.wav"
+      time: 5.0
+    # Coltrane's horn stretched beyond recognition
+    - file: "sampled/drone/coltranehorn1.wav"
+      time: 3.0
+    # Alien atmospheres at two different moments
+    - file: "AlienIsolation-wav/350455364.ogg.wav"
+      time: 55.0
+    - file: "AlienIsolation-wav/350455364.ogg.wav"
+      time: 340.0
+    # SystemShock hiss — sustained spectral texture
+    - file: "SystemShock/amb/ALHISS1.WAV"
+      time: 1.0
+    # SystemShock ambient — a familiar room tone
+    - file: "SystemShock/amb/CLASSIC.WAV"
+      time: 8.0
+    # Human voices from far away, becoming spectral
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 4800.0
+
+# ---------------------------------------------------------------------------
+# Tide — extremely slow, heavily biased deep
+# ---------------------------------------------------------------------------
+tide:
+  deep_weight: 6.0
+  fast_weight: 1.0
+  speed: 2400  # 40-minute cycle — barely surfaces
+
+# ---------------------------------------------------------------------------
+# Section lengths — long, sustained
+# ---------------------------------------------------------------------------
+section_length:
+  min: 30.0
+  max: 90.0
+  mid: 50.0
+
+# ---------------------------------------------------------------------------
+# Subdivisions — long and slow
+# ---------------------------------------------------------------------------
+subdivision_length:
+  deep:
+    min: 10.0
+    max: 40.0
+    mid: 22.0
+  fast:
+    min: 5.0
+    max: 18.0
+    mid: 10.0
+
+# Grain step: always slow — even "fast" is still widely spaced
+grain_step:
+  deep:
+    min: 1.5
+    max: 5.0
+    mid: 2.5
+  fast:
+    min: 0.5
+    max: 2.0
+    mid: 1.0
+
+# Grain overlap: always dense — deep = extreme 10x+, fast = substantial 3x+
+grain_overlap:
+  deep:
+    min: 6.0
+    max: 14.0
+    mid: 10.0
+  fast:
+    min: 2.5
+    max: 5.0
+    mid: 3.5
+
+# FFT: pushed toward large sizes across the board
+blend_fft_size:
+  deep: [8192, 16384]
+  fast: [2048, 4096, 8192]
+
+blend:
+  taper: 0.1
+  curve_power: 4.0
+  phase_mode: "magdist"
+
+# Wide pitch variation — 0.6 octaves = 0.66x to 1.52x speed
+# Creates a submerged, pressure-shifted quality
+speed_range: { min: -0.6, max: 0.6 }
+
+# Very slow channel drift — the spatial field barely moves
+streams:
+  mix_levels: [0.6, 0.6]
+  channel_drift: { min: 0.008, max: 0.025 }
+  min_grains_per_stream: 2
+
+# Extra-dense when returning to anchors
+pool_boost:
+  overlap_mult: 1.6
+  grain_mult: 2.5
+
+# Lower peak level for intimacy. Long fades.
+mastering:
+  per_section_peak: 0.80
+  final_peak: 0.80
+  fade_in: 10.0
+  fade_out: 15.0

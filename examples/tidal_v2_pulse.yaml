@@ -4,14 +4,14 @@
 # every 2 minutes. Short sections, big contrasts. Energetic.
 #
 # Usage:
-#   python tidal_compose.py tidal_v2_pulse.yaml
-#   python tidal_render.py tidal_v2_pulse_score.yaml
+#   audio-db tidal compose examples/tidal_v2_pulse.yaml
+#   audio-db tidal render tidal_v2_pulse_score.yaml
 
 version: 2
 
 sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
 seed: 27182
-overall_time: 1200  # 20 minutes
+overall_time: 1200 # 20 minutes
 
 output:
   directory: "report_v2_tests"
@@ -27,7 +27,7 @@ search:
   models:
     vggish: 0.5
     mel: 0.5
-  rerank_k: 180
+  pool_size: 180
   no_repeats: true
 
 # ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ anchors:
 tide:
   deep_weight: 1.0
   fast_weight: 1.0
-  speed: 120  # 2-minute cycle — dramatic swings
+  speed: 120 # 2-minute cycle — dramatic swings
 
 # ---------------------------------------------------------------------------
 # Section lengths — short to medium
@@ -105,11 +105,11 @@ blend_fft_size:
   fast: [512, 1024, 2048]
 
 blend:
-  taper_divisor: 16
+  taper: 0.0625
   curve_power: 3.0
   phase_mode: "magdist"
 
-speed_range: 0.25
+speed_range: { min: -0.25, max: 0.25 }
 
 streams:
   mix_levels: [0.7, 0.7]

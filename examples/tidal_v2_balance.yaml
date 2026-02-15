@@ -1,21 +1,22 @@
-# DRIFT — v2
-# A 20-minute deep immersion. The tide barely moves — almost always
-# in deep territory. Long grains, heavy layering, large FFTs.
-# Everything is slow and submerged. Pool sounds recur frequently.
+# BALANCE — v2
+# A 20-minute reference piece with even deep/fast cycling.
+# The tide oscillates symmetrically over 8 minutes, giving
+# long stretches of both deep washes and rapid textures.
+# The full range of the system is explored.
 #
 # Usage:
-#   python tidal_compose.py tidal_v2_drift.yaml
-#   python tidal_render.py tidal_v2_drift_score.yaml
+#   audio-db tidal compose examples/tidal_v2_balance.yaml
+#   audio-db tidal render tidal_v2_balance_score.yaml
 
 version: 2
 
 sounds_root: "/Volumes/chrys-rescue/_final/_sounds/"
-seed: 31415
-overall_time: 1200  # 20 minutes
+seed: 16180
+overall_time: 1200 # 20 minutes
 
 output:
   directory: "report_v2_tests"
-  filename: "drift.wav"
+  filename: "balance.wav"
   sample_rate: 44100
 
 # ---------------------------------------------------------------------------
@@ -25,18 +26,18 @@ search:
   scale: "1s"
   mode: "average"
   models:
-    vggish: 0.6
-    mel: 0.4
-  rerank_k: 200
+    vggish: 0.5
+    mel: 0.5
+  pool_size: 180
   no_repeats: true
 
 # ---------------------------------------------------------------------------
-# Anchors — drones, atmospheres
+# Anchors — full set
 # ---------------------------------------------------------------------------
 anchors:
   search_scale: "6s"
-  pool_size: 500
-  probability: 0.35
+  pool_size: 400
+  probability: 0.22
   items:
     - file: "cello/scelsi.wav"
       time: 8.0
@@ -48,89 +49,84 @@ anchors:
       time: 12.0
     - file: "AlienIsolation-wav/201863912.ogg.wav"
       time: 39.7
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 898.0
+    - file: "nov 6 ro and scott/Imported Files/2021-11-05_21h47m05.wav"
+      time: 3246.0
     - file: "sampled/drone/1.wav"
       time: 5.0
-    - file: "sampled/drone/coltranehorn1.wav"
-      time: 3.0
 
 # ---------------------------------------------------------------------------
-# Tide — very slow, biased deep
+# Tide — symmetric, moderate cycle
 # ---------------------------------------------------------------------------
 tide:
-  deep_weight: 4.0
+  deep_weight: 1.0
   fast_weight: 1.0
-  speed: 1800  # 30-minute cycle — barely surfaces
+  speed: 480 # 8-minute cycle
 
 # ---------------------------------------------------------------------------
-# Section lengths — long sections
+# Section lengths — medium
 # ---------------------------------------------------------------------------
 section_length:
-  min: 25.0
-  max: 80.0
-  mid: 45.0
+  min: 10.0
+  max: 45.0
+  mid: 22.0
 
 # ---------------------------------------------------------------------------
-# Subdivisions
+# Subdivisions — full range
 # ---------------------------------------------------------------------------
 subdivision_length:
   deep:
-    min: 8.0
-    max: 35.0
-    mid: 18.0
+    min: 5.0
+    max: 22.0
+    mid: 12.0
   fast:
-    min: 4.0
-    max: 15.0
-    mid: 8.0
+    min: 1.0
+    max: 6.0
+    mid: 2.5
 
-# Grain step: seconds between grain triggers
 grain_step:
   deep:
-    min: 1.5
-    max: 5.0
-    mid: 2.5
-  fast:
     min: 0.5
-    max: 2.0
-    mid: 1.0
+    max: 3.0
+    mid: 1.2
+  fast:
+    min: 0.06
+    max: 0.4
+    mid: 0.15
 
-# Grain overlap: multiplier on grain_step for duration (layers at once)
 grain_overlap:
   deep:
-    min: 3.0
-    max: 8.0
-    mid: 5.0
+    min: 2.5
+    max: 6.0
+    mid: 4.0
   fast:
-    min: 2.0
-    max: 4.0
-    mid: 3.0
+    min: 1.2
+    max: 2.5
+    mid: 1.6
 
-# FFT sizes
 blend_fft_size:
-  deep: [8192, 16384]
-  fast: [4096, 8192]
+  deep: [4096, 8192, 16384]
+  fast: [1024, 2048, 4096]
 
 blend:
-  taper_divisor: 12
-  curve_power: 4.0
+  taper: 0.0625
+  curve_power: 3.0
   phase_mode: "magdist"
 
-# Varispeed — moderate pitch drift for underwater feel
-speed_range: 0.4
+speed_range: { min: -0.3, max: 0.3 }
 
-# Stereo streams
 streams:
-  mix_levels: [0.6, 0.6]
-  channel_drift: { min: 0.01, max: 0.03 }
+  mix_levels: [0.7, 0.7]
+  channel_drift: { min: 0.02, max: 0.06 }
   min_grains_per_stream: 2
 
-# Pool boost — extra dense when returning to anchors
 pool_boost:
-  overlap_mult: 1.5
-  grain_mult: 1.3
+  overlap_mult: 1.3
+  grain_mult: 1.2
 
-# Mastering — long fades, quiet
 mastering:
-  per_section_peak: 0.85
-  final_peak: 0.85
-  fade_in: 8.0
-  fade_out: 12.0
+  per_section_peak: 0.9
+  final_peak: 0.9
+  fade_in: 4.0
+  fade_out: 5.0

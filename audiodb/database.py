@@ -503,6 +503,21 @@ class AudioDatabase:
         if len(vecs) == 0:
             return None
 
+        # Drop rows with NaN/Inf (can occur from silent or corrupt audio)
+        finite_mask = np.all(np.isfinite(vecs), axis=1)
+        n_bad = int((~finite_mask).sum())
+        if n_bad > 0:
+            log.warning(
+                "  %s_%s_%s: dropping %d non-finite vectors (of %d)",
+                model, scale, mode, n_bad, len(vecs),
+            )
+            vecs = vecs[finite_mask]
+            file_idx = file_idx[finite_mask]
+            starts = starts[finite_mask]
+            ends = ends[finite_mask]
+        if len(vecs) == 0:
+            return None
+
         # Compute normalization parameters (build-only: fit on training data)
         mel_mean = None
         if model == 'mel':
@@ -784,7 +799,7 @@ class AudioDatabase:
             self._interpolate_sync,
             vecs_a, vecs_b, n_steps, models, weights,
             pool_k, scale, mode,
-            exclude_files={source_a[0], source_b[0]},
+            exclude_files={source_a[0], source_b[0]} if no_repeats else set(),
             seed=seed,
             no_repeats=no_repeats,
         )

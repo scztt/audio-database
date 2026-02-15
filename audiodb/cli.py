@@ -25,6 +25,12 @@ server_app = typer.Typer(
 )
 app.add_typer(server_app)
 
+tidal_app = typer.Typer(
+    name="tidal",
+    help="Tidal interpolation: compose scores and render audio.",
+)
+app.add_typer(tidal_app)
+
 
 def _run(coro):
     """Run an async coroutine from sync CLI context."""
@@ -54,10 +60,9 @@ def _duration_progress_bar(desc="Analyzing"):
     ETA is computed from cumulative audio duration processed vs estimated total.
     Falls back to file-count progress if duration info isn't available yet.
     """
-    bar = tqdm(desc=desc, unit="s", bar_format=(
-        "{desc}: {percentage:3.0f}%|{bar}| "
-        "{n:.0f}/~{total:.0f}s audio "
-        "[{elapsed}<{remaining}, {rate_fmt}, {postfix}]"
+    bar = tqdm(desc=desc, unit="s", total=1, postfix="starting", bar_format=(
+        "{desc}: {n:.0f}/~{total:.0f}s audio "
+        "[{elapsed}<{remaining}, {postfix}]"
     ))
     def on_progress(cur, total, msg, **kwargs):
         dur = kwargs.get('duration_processed', 0.0)
@@ -298,6 +303,50 @@ def random_query(
     _run(_run_random())
 
 
+@app.command("list")
+def list_files(
+    model: str = typer.Option("vggish", "--model", "-m", help="Model"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
+):
+    """List all files in the database."""
+    async def _run_list():
+        db = _make_db(sounds_root)
+        await db.load(models=[model], scales=[scale], modes=[mode])
+        key = f"{model}_{scale}_{mode}"
+        idx = db.indexes.get(key)
+        if not idx or not idx.files:
+            typer.echo("No files in index.")
+            raise typer.Exit(1)
+        for f in sorted(idx.files):
+            typer.echo(f)
+        typer.echo(f"\n{len(idx.files)} files, {idx.n_vectors} vectors")
+
+    _run(_run_list())
+
+
+@app.command("shuffle")
+def shuffle(
+    model: str = typer.Option("vggish", "--model", "-m", help="Model"),
+    scale: str = typer.Option("2s", "--scale", "-s", help="Time scale"),
+    mode: str = typer.Option("average", "--mode", help="Temporal mode"),
+    sounds_root: str = typer.Option(".", "--root", "-r", help="Sounds root dir"),
+):
+    """Pick one random file+time segment from the database."""
+    async def _run_shuffle():
+        db = _make_db(sounds_root)
+        await db.load(models=[model], scales=[scale], modes=[mode])
+        entries = await db.random(1, model=model, scale=scale, mode=mode)
+        if not entries:
+            typer.echo("Empty index.")
+            raise typer.Exit(1)
+        e = entries[0]
+        typer.echo(f"{e['file']}  @{e['start']:.1f}-{e['end']:.1f}s")
+
+    _run(_run_shuffle())
+
+
 @app.command("run-server")
 def run_server(
     port: int = typer.Option(57140, help="OSC listen port"),
@@ -410,6 +459,45 @@ def server_list():
             f"{status:8s} "
             f"port={port}  pid={pid}"
         )
+
+
+# --- Tidal subcommands ---
+
+
+@tidal_app.command("compose")
+def tidal_compose(
+    config: str = typer.Argument(..., help="YAML config file"),
+    output: Optional[str] = typer.Option(
+        None, "-o", "--output", help="Score output path (default: <config>_score.yaml)"
+    ),
+):
+    """Compose a tidal score from a config file."""
+    from .tidal.compose import load_config, compose, save_score
+
+    async def _run_compose():
+        cfg = load_config(config)
+        score = await compose(cfg, config_path=config)
+        out_path = output or Path(config).stem + "_score.yaml"
+        save_score(score, out_path)
+
+    _run(_run_compose())
+
+
+@tidal_app.command("render")
+def tidal_render(
+    score: str = typer.Argument(..., help="Score YAML file"),
+    output: Optional[str] = typer.Option(
+        None, "-o", "--output", help="Output WAV path (overrides score)"
+    ),
+):
+    """Render a tidal score to a WAV file."""
+    from .tidal.render import load_score, render
+
+    async def _run_render():
+        s = load_score(score)
+        await render(s, output_override=output)
+
+    _run(_run_render())
 
 
 # --- Helpers ---
