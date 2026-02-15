@@ -126,6 +126,7 @@ blend:
   taper: 0.1
   curve_power: 4.0
   phase_mode: "magdist"
+  rms_correction: false
 
 # Wide pitch variation — 0.6 octaves = 0.66x to 1.52x speed
 # Creates a submerged, pressure-shifted quality

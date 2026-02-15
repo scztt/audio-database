@@ -105,6 +105,7 @@ blend:
   taper: 0.0625
   curve_power: 2.5
   phase_mode: "magdist"
+  rms_correction: false
 
 # Minimal pitch variation — keep things crisp
 speed_range: { min: -0.15, max: 0.15 }

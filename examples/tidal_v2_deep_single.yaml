@@ -84,6 +84,7 @@ blend:
   taper: 0.021 # small taper — sharp cepstral transitions
   curve_power: 4.0
   phase_mode: "magdist"
+  rms_correction: false
 
 speed_range: { min: -0.35, max: 0.35 }
 

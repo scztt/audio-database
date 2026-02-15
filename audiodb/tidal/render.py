@@ -123,6 +123,7 @@ def render_section(section, path, grains, render_cfg):
     mix_levels = stream_cfg.get("mix_levels", [0.7, 0.7])
     curve_power = blend_cfg.get("curve_power", 3.0)
     phase_mode = blend_cfg.get("phase_mode", "magdist")
+    rms_correction = blend_cfg.get("rms_correction", False)
 
     prob_a = section.get("channel", {}).get("prob_a", 0.5)
     dest_type = section["destination"].get("type", "random")
@@ -151,8 +152,10 @@ def render_section(section, path, grains, render_cfg):
         key = (fft_size, taper)
         if key not in blend_fn_cache:
             blend_fn_cache[key] = (
-                make_blend_fn("up", fft_size, taper, curve_power, phase_mode),
-                make_blend_fn("down", fft_size, taper, curve_power, phase_mode),
+                make_blend_fn("up", fft_size, taper, curve_power, phase_mode,
+                              rms_correction=rms_correction),
+                make_blend_fn("down", fft_size, taper, curve_power, phase_mode,
+                              rms_correction=rms_correction),
             )
         return blend_fn_cache[key]
 
@@ -533,6 +536,7 @@ async def render(score, output_override=None):
     blend_cfg = render_cfg.get("blend", {})
     curve_power = blend_cfg.get("curve_power", 3.0)
     phase_mode = blend_cfg.get("phase_mode", "magdist")
+    rms_correction = blend_cfg.get("rms_correction", False)
 
     playback_offsets = [0.0]
     final = all_audio[0]
@@ -560,7 +564,8 @@ async def render(score, output_override=None):
 
             if ov_n >= fft_size * 2:
                 direction = "down" if (i % 2 == 1) else "up"
-                fn = make_blend_fn(direction, fft_size, taper, curve_power, phase_mode)
+                fn = make_blend_fn(direction, fft_size, taper, curve_power, phase_mode,
+                                   rms_correction=rms_correction)
                 blended = fn(final[-ov_n:], seg[:ov_n], sr)
             else:
                 # Too short for cepstral wipe — linear fallback

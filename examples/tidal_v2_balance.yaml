@@ -113,6 +113,7 @@ blend:
   taper: 0.0625
   curve_power: 3.0
   phase_mode: "magdist"
+  rms_correction: false
 
 speed_range: { min: -0.3, max: 0.3 }
 

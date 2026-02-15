@@ -105,6 +105,7 @@ def cepwipe_core(
     curve_type="ease_out",
     taper=64,
     phase_mode="magdist",
+    rms_correction=False,
 ):
     """Energy-conserving cepstral wipe."""
     n = min(len(a_audio), len(b_audio))
@@ -195,6 +196,47 @@ def cepwipe_core(
         result[:, t_idx] = merged_mag * np.exp(1j * phase)
 
     blended = librosa.istft(result, n_fft=n_fft, hop_length=hop_length, length=n)
+
+    # --- Time-domain RMS correction ---
+    if not rms_correction:
+        return blended.astype(np.float32)
+
+    # ISTFT overlap-add with blended phases causes energy loss (destructive
+    # interference at frame boundaries).  Measure actual vs expected RMS in
+    # short windows and apply a smooth gain envelope to compensate.
+    rms_win = n_fft
+    rms_hop = hop_length
+    n_rms = 1 + (n - rms_win) // rms_hop
+    if n_rms >= 3:
+        expected_rms = np.zeros(n_rms, dtype=np.float64)
+        actual_rms = np.zeros(n_rms, dtype=np.float64)
+        for ri in range(n_rms):
+            s = ri * rms_hop
+            e = s + rms_win
+            t_center = (s + e) / 2.0 / n
+            a_rms = np.sqrt(np.mean(a_audio[s:e].astype(np.float64) ** 2))
+            b_rms = np.sqrt(np.mean(b_audio[s:e].astype(np.float64) ** 2))
+            expected_rms[ri] = (1.0 - t_center) * a_rms + t_center * b_rms
+            actual_rms[ri] = np.sqrt(np.mean(blended[s:e].astype(np.float64) ** 2))
+
+        # Compute gain ratio, clamp to avoid extreme boosts
+        gain = np.where(
+            actual_rms > eps,
+            np.clip(expected_rms / actual_rms, 0.5, 2.0),
+            1.0,
+        )
+        # Smooth the gain curve to avoid clicks
+        from scipy.ndimage import uniform_filter1d
+        gain = uniform_filter1d(gain, size=min(5, n_rms)).astype(np.float32)
+
+        # Interpolate to sample-level and apply
+        gain_samples = np.interp(
+            np.arange(n),
+            np.arange(n_rms) * rms_hop + rms_win // 2,
+            gain,
+        ).astype(np.float32)
+        blended = blended * gain_samples
+
     return blended.astype(np.float32)
 
 
@@ -245,7 +287,8 @@ def spectral_ola(segments, overlaps_s, blend_fn_up, blend_fn_down, sr=44100):
     return out.astype(np.float32)
 
 
-def make_blend_fn(direction, n_fft, taper, curve_power=3.0, phase_mode="magdist"):
+def make_blend_fn(direction, n_fft, taper, curve_power=3.0, phase_mode="magdist",
+                  rms_correction=False):
     curve_type = "ease_out" if direction == "down" else "ease_in"
 
     def fn(a, b, sr):
@@ -260,6 +303,7 @@ def make_blend_fn(direction, n_fft, taper, curve_power=3.0, phase_mode="magdist"
                     direction=direction, curve_type=curve_type,
                     curve_power=curve_power, taper=taper,
                     phase_mode=phase_mode,
+                    rms_correction=rms_correction,
                 )
             return result
 
@@ -269,6 +313,7 @@ def make_blend_fn(direction, n_fft, taper, curve_power=3.0, phase_mode="magdist"
             direction=direction, curve_type=curve_type,
             curve_power=curve_power, taper=taper,
             phase_mode=phase_mode,
+            rms_correction=rms_correction,
         )
 
     return fn

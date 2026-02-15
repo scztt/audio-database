@@ -107,6 +107,7 @@ blend:
   taper: 0.083
   curve_power: 4.0
   phase_mode: "magdist"
+  rms_correction: false
 
 # Varispeed — moderate pitch drift for underwater feel
 speed_range: { min: -0.1, max: 0.1 }

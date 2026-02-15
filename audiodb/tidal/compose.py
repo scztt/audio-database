@@ -466,6 +466,7 @@ async def compose(cfg, config_path=None):
                 "taper": blend_cfg.get("taper", 1 / 16),
                 "curve_power": blend_cfg.get("curve_power", 3.0),
                 "phase_mode": blend_cfg.get("phase_mode", "magdist"),
+                "rms_correction": blend_cfg.get("rms_correction", False),
             },
             "speed_range": cfg.get("speed_range", 0.3),
             "streams": {
