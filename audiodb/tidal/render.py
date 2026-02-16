@@ -482,6 +482,7 @@ async def render(score, output_override=None):
                 scale=search["scale"],
                 mode=search["mode"],
                 no_repeats=search.get("no_repeats", True),
+                seed=section["seed"],
             )
         except Exception as e:
             print(f"  QUERY ERROR: {e} -- skipping")
